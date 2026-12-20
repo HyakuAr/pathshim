@@ -134,7 +134,7 @@ fn read_raw_reg_string(key: &RegKey, name: &str) -> Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::Registry(format!("read `{name}`: {e}"))),
     };
-    if raw.bytes.len() % 2 != 0 {
+    if !raw.bytes.len().is_multiple_of(2) {
         return Err(Error::Registry(format!(
             "`{name}` has odd UTF-16 byte length"
         )));
