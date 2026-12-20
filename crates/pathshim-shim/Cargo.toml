@@ -1,0 +1,15 @@
+[package]
+name = "pathshim-shim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "pathshim-shim-console"
+path = "src/bin/console.rs"
+
+[[bin]]
+name = "pathshim-shim-gui"
+path = "src/bin/gui.rs"
