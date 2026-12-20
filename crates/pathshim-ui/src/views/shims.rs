@@ -36,7 +36,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         button(text("Sync Now").size(12.5))
             .padding([6, 12])
             .style(theme::secondary_button)
-            .on_press(Message::SyncShimsNow),
+            .on_press_maybe((!app.is_busy()).then_some(Message::SyncShimsNow)),
+        button(text("Unmerge All").size(12.5))
+            .padding([6, 12])
+            .style(theme::secondary_button)
+            .on_press_maybe(
+                (!app.is_busy() && !app.manifest.sources.is_empty())
+                    .then_some(Message::RequestUnmergeAll)
+            ),
         button(text("Open Shims Folder").size(12.5))
             .padding([6, 12])
             .style(theme::secondary_button)
@@ -151,13 +158,12 @@ fn active_shims_list(app: &App, collisions_only: bool) -> Element<'_, Message> {
                     button(text(label).size(11.5).font(Font::MONOSPACE))
                         .padding([3, 8])
                         .style(theme::secondary_button)
-                        .on_press(Message::SetShimOverride(
-                            shim.command_lower.clone(),
-                            alt.clone(),
-                        )),
+                        .on_press_maybe((!app.is_busy()).then(|| {
+                            Message::SetShimOverride(shim.command_lower.clone(), alt.clone())
+                        })),
                 );
             }
-            item_col = item_col.push(alt_row);
+            item_col = item_col.push(alt_row.wrap());
         }
 
         col = col.push(container(item_col).width(Length::Fill).padding([10, 14]));
@@ -199,14 +205,16 @@ fn sources_list(app: &App) -> Element<'_, Message> {
                 button(text("Unmerge to PATH").size(12))
                     .padding([5, 10])
                     .style(theme::secondary_button)
-                    .on_press(Message::UnmergeSource(src.path.clone())),
+                    .on_press_maybe(
+                        (!app.is_busy()).then(|| Message::UnmergeSource(src.path.clone())),
+                    ),
             );
         }
         action_row = action_row.push(
             button(text("Remove").size(12))
                 .padding([5, 10])
                 .style(theme::secondary_button)
-                .on_press(Message::RemoveSource(src.path.clone())),
+                .on_press_maybe((!app.is_busy()).then(|| Message::RemoveSource(src.path.clone()))),
         );
 
         let line = row![

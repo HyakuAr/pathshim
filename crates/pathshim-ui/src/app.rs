@@ -2,16 +2,17 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 
-use iced::widget::{column, container, row, text};
+use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Task, window};
 use pathshim_core::manifest::Manifest;
 use pathshim_core::ops::{
     add_manual_source, merge_selected_entries, remove_managed_source, restore_snapshot_by_id,
+    set_shim_override_locked, unmerge_all_sources,
 };
 use pathshim_core::paths::{AppPaths, sibling_exe};
 use pathshim_core::registry::{TrayStatus, query_tray_status};
 use pathshim_core::scanner::{EntryCategory, PathEntryInfo, ScanReport, scan_live_path};
-use pathshim_core::shim_mgr::{ResolvedShim, resolve_shims, sync_shims};
+use pathshim_core::shim_mgr::{ResolvedShim, resolve_shims, sync_shims_locked};
 use pathshim_core::snapshot::{Snapshot, create_live_snapshot, list_snapshots};
 
 use crate::theme;
@@ -40,9 +41,22 @@ pub enum ShimSubTab {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    MergeAllSafe { count: usize, chars: usize },
+    RestoreSnapshot { id: String },
+    UnmergeAll { count: usize },
+}
+
+#[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpOutcome {
+    pub toast: Option<Toast>,
+    pub rescan_path: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,20 +70,25 @@ pub enum Message {
     SearchChanged(String),
     SelectFilter(ScanFilter),
     ToggleEntry(usize),
+    Rescan,
     ToggleAddChooser,
     PickFolder,
     PickBinary,
     BackupNow,
     MergeSelected,
-    MergeAllSafe,
+    RequestMergeAllSafe,
     SelectShimSubTab(ShimSubTab),
     SyncShimsNow,
     SetShimOverride(String, PathBuf),
     UnmergeSource(PathBuf),
+    RequestUnmergeAll,
     RemoveSource(PathBuf),
     OpenShimsFolder,
-    RestoreSnapshot(String),
+    RequestRestoreSnapshot(String),
     OpenRecoveryFolder,
+    ConfirmPending,
+    CancelPending,
+    OpFinished(OpOutcome),
     DismissToast,
 }
 
@@ -86,10 +105,16 @@ pub struct App {
     pub snapshots: Vec<Snapshot>,
     pub tray_status: TrayStatus,
     pub show_add_chooser: bool,
+    pub in_flight_ops: usize,
+    pub pending_confirm: Option<ConfirmAction>,
     pub toast: Option<Toast>,
 }
 
 impl App {
+    pub fn is_busy(&self) -> bool {
+        self.in_flight_ops > 0
+    }
+
     pub fn boot() -> (Self, Task<Message>) {
         let paths = AppPaths::discover().unwrap_or_else(|_| {
             AppPaths::from_roots(
@@ -108,7 +133,16 @@ impl App {
         });
 
         let selected_ids = default_selection(&scan);
-        let manifest = Manifest::load(&paths).unwrap_or_default();
+        let (manifest, boot_toast) = match Manifest::load(&paths) {
+            Ok(m) => (m, None),
+            Err(e) => (
+                Manifest::default(),
+                Some(Toast {
+                    message: format!("Failed to load manifest.json: {e}"),
+                    is_error: true,
+                }),
+            ),
+        };
         let resolved_shims = resolve_shims(&manifest);
         let snapshots = list_snapshots(&paths).unwrap_or_default();
         let tray_status = query_tray_status(&paths.tray_pid_path);
@@ -126,7 +160,9 @@ impl App {
             snapshots,
             tray_status,
             show_add_chooser: false,
-            toast: None,
+            in_flight_ops: 0,
+            pending_confirm: None,
+            toast: boot_toast,
         };
 
         (app, Task::none())
@@ -147,27 +183,60 @@ impl App {
                 return window::latest().and_then(window::close);
             }
             Message::ToggleTray => {
+                if self.is_busy() {
+                    return Task::none();
+                }
                 self.tray_status = query_tray_status(&self.paths.tray_pid_path);
                 if !self.tray_status.active {
                     if let Some(tray_exe) = sibling_exe("pathshim-tray.exe") {
                         match Command::new(tray_exe).spawn() {
                             Ok(_) => {
-                                std::thread::sleep(std::time::Duration::from_millis(120));
-                                self.tray_status = query_tray_status(&self.paths.tray_pid_path);
-                                self.set_toast("Background tray watcher started", false);
+                                let paths = self.paths.clone();
+                                self.in_flight_ops += 1;
+                                return Task::perform(
+                                    async move {
+                                        let mut started = false;
+                                        for _ in 0..10 {
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                60,
+                                            ));
+                                            if query_tray_status(&paths.tray_pid_path).active {
+                                                started = true;
+                                                break;
+                                            }
+                                        }
+                                        OpOutcome {
+                                            toast: Some(if started {
+                                                Toast {
+                                                    message: "Background tray watcher started"
+                                                        .into(),
+                                                    is_error: false,
+                                                }
+                                            } else {
+                                                Toast {
+                                                    message:
+                                                        "Tray process exited before becoming ready"
+                                                            .into(),
+                                                    is_error: true,
+                                                }
+                                            }),
+                                            rescan_path: false,
+                                        }
+                                    },
+                                    Message::OpFinished,
+                                );
                             }
                             Err(e) => self.set_toast(format!("Failed to start tray: {e}"), true),
                         }
                     } else {
                         self.set_toast("pathshim-tray.exe not found beside GUI binary", true);
                     }
-                } else {
-                    self.tray_status = query_tray_status(&self.paths.tray_pid_path);
                 }
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
                 self.show_add_chooser = false;
+                self.pending_confirm = None;
                 self.tray_status = query_tray_status(&self.paths.tray_pid_path);
             }
             Message::SearchChanged(q) => {
@@ -177,6 +246,9 @@ impl App {
                 self.filter = f;
             }
             Message::ToggleEntry(id) => {
+                if self.is_busy() {
+                    return Task::none();
+                }
                 let locked = self
                     .scan
                     .entries
@@ -188,66 +260,143 @@ impl App {
                     self.selected_ids.insert(id);
                 }
             }
+            Message::Rescan => {
+                if !self.is_busy() {
+                    self.pending_confirm = None;
+                    self.refresh_all(true);
+                    self.set_toast("Rescanned System and User PATH", false);
+                }
+            }
             Message::ToggleAddChooser => {
-                self.show_add_chooser = !self.show_add_chooser;
+                if !self.is_busy() {
+                    self.show_add_chooser = !self.show_add_chooser;
+                }
             }
             Message::PickFolder => {
-                self.show_add_chooser = false;
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Select folder containing CLI binaries")
-                    .pick_folder()
-                {
-                    match add_manual_source(&self.paths, folder.clone()) {
-                        Ok(report) => {
-                            self.refresh_all();
-                            self.set_toast(
-                                format!(
-                                    "Added folder ({} active shims)",
-                                    report.active_shims.len()
-                                ),
-                                false,
-                            );
-                        }
-                        Err(e) => self.set_toast(e.to_string(), true),
-                    }
+                if self.is_busy() {
+                    return Task::none();
                 }
+                self.show_add_chooser = false;
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Select folder containing CLI binaries")
+                            .pick_folder();
+                        match picked {
+                            None => OpOutcome {
+                                toast: None,
+                                rescan_path: false,
+                            },
+                            Some(folder) => match add_manual_source(&paths, folder) {
+                                Ok(report) => OpOutcome {
+                                    toast: Some(Toast {
+                                        message: format!(
+                                            "Added folder ({} active shims)",
+                                            report.active_shims.len()
+                                        ),
+                                        is_error: false,
+                                    }),
+                                    rescan_path: true,
+                                },
+                                Err(e) => OpOutcome {
+                                    toast: Some(Toast {
+                                        message: e.to_string(),
+                                        is_error: true,
+                                    }),
+                                    rescan_path: false,
+                                },
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
             }
             Message::PickBinary => {
+                if self.is_busy() {
+                    return Task::none();
+                }
                 self.show_add_chooser = false;
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Select executable or script")
-                    .add_filter(
-                        "Executables & Scripts",
-                        &["exe", "cmd", "bat", "ps1", "com"],
-                    )
-                    .pick_file()
-                {
-                    match add_manual_source(&self.paths, file) {
-                        Ok(report) => {
-                            self.refresh_all();
-                            self.set_toast(
-                                format!(
-                                    "Added binary ({} active shims)",
-                                    report.active_shims.len()
-                                ),
-                                false,
-                            );
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Select executable or script")
+                            .add_filter(
+                                "Executables & Scripts",
+                                &["exe", "cmd", "bat", "ps1", "com"],
+                            )
+                            .pick_file();
+                        match picked {
+                            None => OpOutcome {
+                                toast: None,
+                                rescan_path: false,
+                            },
+                            Some(file) => match add_manual_source(&paths, file) {
+                                Ok(report) => OpOutcome {
+                                    toast: Some(Toast {
+                                        message: format!(
+                                            "Added binary ({} active shims)",
+                                            report.active_shims.len()
+                                        ),
+                                        is_error: false,
+                                    }),
+                                    rescan_path: true,
+                                },
+                                Err(e) => OpOutcome {
+                                    toast: Some(Toast {
+                                        message: e.to_string(),
+                                        is_error: true,
+                                    }),
+                                    rescan_path: false,
+                                },
+                            },
                         }
-                        Err(e) => self.set_toast(e.to_string(), true),
-                    }
-                }
+                    },
+                    Message::OpFinished,
+                );
             }
-            Message::BackupNow => match create_live_snapshot(&self.paths, "manual backup") {
-                Ok(snap) => {
-                    self.snapshots = list_snapshots(&self.paths).unwrap_or_default();
-                    self.set_toast(
-                        format!("Backup {} saved + EMERGENCY_RESTORE.ps1 updated", snap.id),
-                        false,
-                    );
+            Message::BackupNow => {
+                if self.is_busy() {
+                    return Task::none();
                 }
-                Err(e) => self.set_toast(format!("Backup failed: {e}"), true),
-            },
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        match create_live_snapshot(&paths, "manual backup") {
+                            Ok(snap) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!(
+                                        "Backup {} saved + EMERGENCY_RESTORE.ps1 updated",
+                                        snap.id
+                                    ),
+                                    is_error: false,
+                                }),
+                                rescan_path: false,
+                            },
+                            Err(e) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!("Backup failed: {e}"),
+                                    is_error: true,
+                                }),
+                                rescan_path: false,
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
+            }
             Message::MergeSelected => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                self.pending_confirm = None;
                 let entries: Vec<PathEntryInfo> = self
                     .scan
                     .entries
@@ -255,81 +404,260 @@ impl App {
                     .filter(|e| self.selected_ids.contains(&e.id) && !e.category.is_locked())
                     .cloned()
                     .collect();
-                self.execute_merge(&entries);
+                return self.spawn_merge(entries);
             }
-            Message::MergeAllSafe => {
-                let entries: Vec<PathEntryInfo> = self
+            Message::RequestMergeAllSafe => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                let count = self
                     .scan
                     .entries
                     .iter()
                     .filter(|e| e.category.is_default_mergeable())
-                    .cloned()
-                    .collect();
-                self.execute_merge(&entries);
+                    .count();
+                let chars = self.scan.safe_chars_savable();
+                if count > 0 {
+                    self.pending_confirm = Some(ConfirmAction::MergeAllSafe { count, chars });
+                }
             }
             Message::SelectShimSubTab(sub) => {
                 self.shim_sub_tab = sub;
+                self.pending_confirm = None;
             }
-            Message::SyncShimsNow => match sync_shims(&self.paths, &mut self.manifest) {
-                Ok(report) => {
-                    self.resolved_shims = report.active_shims;
-                    self.set_toast(
-                        format!(
-                            "Synced shims (+{} / -{}, {} total)",
-                            report.added,
-                            report.removed,
-                            self.resolved_shims.len()
-                        ),
-                        false,
-                    );
+            Message::SyncShimsNow => {
+                if self.is_busy() {
+                    return Task::none();
                 }
-                Err(e) => self.set_toast(format!("Sync failed: {e}"), true),
-            },
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        match sync_shims_locked(&paths) {
+                            Ok(report) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!(
+                                        "Synced shims (+{} / -{}, {} total)",
+                                        report.added,
+                                        report.removed,
+                                        report.active_shims.len()
+                                    ),
+                                    is_error: false,
+                                }),
+                                rescan_path: false,
+                            },
+                            Err(e) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!("Sync failed: {e}"),
+                                    is_error: true,
+                                }),
+                                rescan_path: false,
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
+            }
             Message::SetShimOverride(cmd, target) => {
-                self.manifest.overrides.insert(cmd.clone(), target);
-                match sync_shims(&self.paths, &mut self.manifest) {
-                    Ok(report) => {
-                        self.resolved_shims = report.active_shims;
-                        self.set_toast(format!("Updated active target for `{cmd}`"), false);
-                    }
-                    Err(e) => self.set_toast(format!("Failed to update override: {e}"), true),
+                if self.is_busy() {
+                    return Task::none();
+                }
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        match set_shim_override_locked(&paths, cmd.clone(), target) {
+                            Ok(_) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!("Updated active target for `{cmd}`"),
+                                    is_error: false,
+                                }),
+                                rescan_path: false,
+                            },
+                            Err(e) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!("Failed to update override: {e}"),
+                                    is_error: true,
+                                }),
+                                rescan_path: false,
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
+            }
+            Message::UnmergeSource(path) => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        match remove_managed_source(&paths, &path, true) {
+                            Ok(_) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!(
+                                        "Restored {} back to native PATH",
+                                        path.display()
+                                    ),
+                                    is_error: false,
+                                }),
+                                rescan_path: true,
+                            },
+                            Err(e) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: e.to_string(),
+                                    is_error: true,
+                                }),
+                                rescan_path: false,
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
+            }
+            Message::RequestUnmergeAll => {
+                if !self.is_busy() && !self.manifest.sources.is_empty() {
+                    self.pending_confirm = Some(ConfirmAction::UnmergeAll {
+                        count: self.manifest.sources.len(),
+                    });
                 }
             }
-            Message::UnmergeSource(path) => match remove_managed_source(&self.paths, &path, true) {
-                Ok(_) => {
-                    self.refresh_all();
-                    self.set_toast(
-                        format!("Restored {} back to native PATH", path.display()),
-                        false,
-                    );
+            Message::RemoveSource(path) => {
+                if self.is_busy() {
+                    return Task::none();
                 }
-                Err(e) => self.set_toast(e.to_string(), true),
-            },
-            Message::RemoveSource(path) => match remove_managed_source(&self.paths, &path, false) {
-                Ok(_) => {
-                    self.refresh_all();
-                    self.set_toast(format!("Removed {} from PathShim", path.display()), false);
-                }
-                Err(e) => self.set_toast(e.to_string(), true),
-            },
+                self.pending_confirm = None;
+                self.in_flight_ops += 1;
+                let paths = self.paths.clone();
+                return Task::perform(
+                    async move {
+                        match remove_managed_source(&paths, &path, false) {
+                            Ok(_) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: format!("Removed {} from PathShim", path.display()),
+                                    is_error: false,
+                                }),
+                                rescan_path: false,
+                            },
+                            Err(e) => OpOutcome {
+                                toast: Some(Toast {
+                                    message: e.to_string(),
+                                    is_error: true,
+                                }),
+                                rescan_path: false,
+                            },
+                        }
+                    },
+                    Message::OpFinished,
+                );
+            }
             Message::OpenShimsFolder => {
                 let _ = self.paths.ensure_dirs();
                 let _ = Command::new("explorer.exe")
                     .arg(&self.paths.shims_dir)
                     .spawn();
             }
-            Message::RestoreSnapshot(id) => match restore_snapshot_by_id(&self.paths, &id) {
-                Ok(snap) => {
-                    self.refresh_all();
-                    self.set_toast(format!("Restored PATH from snapshot {}", snap.id), false);
+            Message::RequestRestoreSnapshot(id) => {
+                if !self.is_busy() {
+                    self.pending_confirm = Some(ConfirmAction::RestoreSnapshot { id });
                 }
-                Err(e) => self.set_toast(format!("Restore failed: {e}"), true),
-            },
+            }
             Message::OpenRecoveryFolder => {
                 let _ = self.paths.ensure_dirs();
                 let _ = Command::new("explorer.exe")
                     .arg(&self.paths.recovery_dir)
                     .spawn();
+            }
+            Message::ConfirmPending => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                let Some(action) = self.pending_confirm.take() else {
+                    return Task::none();
+                };
+                match action {
+                    ConfirmAction::MergeAllSafe { .. } => {
+                        let entries: Vec<PathEntryInfo> = self
+                            .scan
+                            .entries
+                            .iter()
+                            .filter(|e| e.category.is_default_mergeable())
+                            .cloned()
+                            .collect();
+                        return self.spawn_merge(entries);
+                    }
+                    ConfirmAction::RestoreSnapshot { id } => {
+                        self.in_flight_ops += 1;
+                        let paths = self.paths.clone();
+                        return Task::perform(
+                            async move {
+                                match restore_snapshot_by_id(&paths, &id) {
+                                    Ok(snap) => OpOutcome {
+                                        toast: Some(Toast {
+                                            message: format!(
+                                                "Restored PATH from snapshot {}",
+                                                snap.id
+                                            ),
+                                            is_error: false,
+                                        }),
+                                        rescan_path: true,
+                                    },
+                                    Err(e) => OpOutcome {
+                                        toast: Some(Toast {
+                                            message: format!("Restore failed: {e}"),
+                                            is_error: true,
+                                        }),
+                                        rescan_path: false,
+                                    },
+                                }
+                            },
+                            Message::OpFinished,
+                        );
+                    }
+                    ConfirmAction::UnmergeAll { .. } => {
+                        self.in_flight_ops += 1;
+                        let paths = self.paths.clone();
+                        return Task::perform(
+                            async move {
+                                match unmerge_all_sources(&paths) {
+                                    Ok(_) => OpOutcome {
+                                        toast: Some(Toast {
+                                            message:
+                                                "Unmerged all sources back to native Windows PATH"
+                                                    .into(),
+                                            is_error: false,
+                                        }),
+                                        rescan_path: true,
+                                    },
+                                    Err(e) => OpOutcome {
+                                        toast: Some(Toast {
+                                            message: format!("Unmerge failed: {e}"),
+                                            is_error: true,
+                                        }),
+                                        rescan_path: false,
+                                    },
+                                }
+                            },
+                            Message::OpFinished,
+                        );
+                    }
+                }
+            }
+            Message::CancelPending => {
+                self.pending_confirm = None;
+            }
+            Message::OpFinished(outcome) => {
+                self.in_flight_ops = self.in_flight_ops.saturating_sub(1);
+                self.pending_confirm = None;
+                self.refresh_all(outcome.rescan_path);
+                if let Some(t) = outcome.toast {
+                    self.toast = Some(t);
+                }
             }
             Message::DismissToast => {
                 self.toast = None;
@@ -353,12 +681,54 @@ impl App {
             ActiveTab::Snapshots => content.push(views::snapshots::view(self)),
         };
 
+        if let Some(confirm) = &self.pending_confirm {
+            let prompt = match confirm {
+                ConfirmAction::MergeAllSafe { count, chars } => format!(
+                    "Merge {count} safe entries into PathShim (-{} chars)? A backup snapshot will be created first.",
+                    format_num(*chars)
+                ),
+                ConfirmAction::RestoreSnapshot { id } => format!(
+                    "Restore System and User PATH from snapshot {id}? Current PATH will be backed up first."
+                ),
+                ConfirmAction::UnmergeAll { count } => format!(
+                    "Restore all {count} managed sources back to native Windows PATH and remove shims?"
+                ),
+            };
+
+            let confirm_bar = container(
+                row![
+                    text(prompt).size(12).color(theme::BADGE_WARN_TEXT),
+                    space::horizontal(),
+                    button(text("Cancel").size(11.5))
+                        .padding([4, 10])
+                        .style(theme::secondary_button)
+                        .on_press(Message::CancelPending),
+                    button(text("Confirm").size(11.5))
+                        .padding([4, 12])
+                        .style(theme::primary_button)
+                        .on_press_maybe((!self.is_busy()).then_some(Message::ConfirmPending)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 12])
+            .style(theme::badge_pill(
+                theme::BADGE_WARN_BG,
+                theme::BADGE_WARN_BORDER,
+                theme::BADGE_WARN_TEXT,
+            ));
+
+            content =
+                content.push(container(confirm_bar).padding(theme::pad4(0.0, 18.0, 10.0, 18.0)));
+        }
+
         if let Some(toast) = &self.toast {
             let bar = container(
                 row![
                     text(&toast.message).size(12),
-                    iced::widget::space::horizontal(),
-                    iced::widget::button(text("Dismiss").size(11))
+                    space::horizontal(),
+                    button(text("Dismiss").size(11))
                         .padding([2, 8])
                         .style(theme::secondary_button)
                         .on_press(Message::DismissToast),
@@ -379,37 +749,59 @@ impl App {
             .into()
     }
 
-    fn execute_merge(&mut self, entries: &[PathEntryInfo]) {
+    fn spawn_merge(&mut self, entries: Vec<PathEntryInfo>) -> Task<Message> {
         if entries.is_empty() {
             self.set_toast("No mergeable entries selected", true);
-            return;
+            return Task::none();
         }
-        match merge_selected_entries(&self.paths, entries) {
-            Ok(outcome) => {
-                self.refresh_all();
-                let total_saved = outcome.system_chars_saved + outcome.user_chars_saved;
-                self.set_toast(
-                    format!(
-                        "Merged {} entries (-{} chars, {} active shims). Snapshot {} saved.",
-                        outcome.merged_count,
-                        format_num(total_saved),
-                        outcome.sync.active_shims.len(),
-                        outcome.snapshot.id
-                    ),
-                    false,
-                );
-            }
-            Err(e) => self.set_toast(e.to_string(), true),
-        }
+        self.in_flight_ops += 1;
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                match merge_selected_entries(&paths, &entries) {
+                    Ok(outcome) => {
+                        let total_saved = outcome.system_chars_saved + outcome.user_chars_saved;
+                        OpOutcome {
+                            toast: Some(Toast {
+                                message: format!(
+                                    "Merged {} entries (-{} chars, {} active shims). Snapshot {} saved.",
+                                    outcome.merged_count,
+                                    format_num(total_saved),
+                                    outcome.sync.active_shims.len(),
+                                    outcome.snapshot.id
+                                ),
+                                is_error: false,
+                            }),
+                            rescan_path: true,
+                        }
+                    }
+                    Err(e) => OpOutcome {
+                        toast: Some(Toast {
+                            message: e.to_string(),
+                            is_error: true,
+                        }),
+                        rescan_path: false,
+                    },
+                }
+            },
+            Message::OpFinished,
+        )
     }
 
-    fn refresh_all(&mut self) {
-        if let Ok(scan) = scan_live_path(&self.paths) {
+    fn refresh_all(&mut self, rescan_path: bool) {
+        if rescan_path && let Ok(scan) = scan_live_path(&self.paths) {
             self.selected_ids = default_selection(&scan);
             self.scan = scan;
         }
-        self.manifest = Manifest::load(&self.paths).unwrap_or_default();
-        self.resolved_shims = resolve_shims(&self.manifest);
+        match Manifest::load(&self.paths) {
+            Ok(m) => {
+                self.manifest = m;
+                self.resolved_shims = resolve_shims(&self.manifest);
+            }
+            Err(e) => {
+                self.set_toast(format!("Failed to reload manifest.json: {e}"), true);
+            }
+        }
         self.snapshots = list_snapshots(&self.paths).unwrap_or_default();
         self.tray_status = query_tray_status(&self.paths.tray_pid_path);
     }
@@ -448,8 +840,8 @@ impl App {
             })
             .collect();
 
-        // Keep OS-protected and DLL-only items visibly pinned at the top, followed
-        // by safe/duplicate items and shared-DLL cautions.
+        // Surface actionable entries (safe to merge, duplicates, dead) first,
+        // followed by shared-DLL cautions and locked OS/DLL-only entries.
         items.sort_by_key(|e| (category_sort_rank(e.category), e.id));
         items
     }
@@ -476,7 +868,7 @@ fn default_selection(scan: &ScanReport) -> BTreeSet<usize> {
 }
 
 pub fn divider<'a>() -> Element<'a, Message> {
-    container(iced::widget::space::horizontal())
+    container(space::horizontal())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
         .style(theme::divider_line)

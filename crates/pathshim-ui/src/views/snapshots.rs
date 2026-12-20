@@ -1,20 +1,18 @@
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Font, Length};
 
-use crate::app::{App, Message, divider, format_num};
+use crate::app::{App, Message, divider, format_num, middle_truncate};
 use crate::icons;
 use crate::theme;
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    let rec_display = middle_truncate(&app.paths.recovery_dir.to_string_lossy(), 44);
     let toolbar = container(
         row![
-            text(format!(
-                "Recovery directory: {}",
-                app.paths.recovery_dir.display()
-            ))
-            .size(12)
-            .font(Font::MONOSPACE)
-            .color(theme::TEXT_MUTED),
+            text(format!("Recovery directory: {rec_display}"))
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(theme::TEXT_MUTED),
             space::horizontal(),
             button(
                 row![
@@ -26,7 +24,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             )
             .padding([6, 12])
             .style(theme::secondary_button)
-            .on_press(Message::BackupNow),
+            .on_press_maybe((!app.is_busy()).then_some(Message::BackupNow)),
             button(text("Open Recovery Folder").size(12.5))
                 .padding([6, 12])
                 .style(theme::secondary_button)
@@ -75,16 +73,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )
             };
 
-            let restore_btn = {
-                let b = button(text("Restore").size(12))
-                    .padding([5, 12])
-                    .style(theme::secondary_button);
-                if valid {
-                    b.on_press(Message::RestoreSnapshot(snap.id.clone()))
-                } else {
-                    b
-                }
-            };
+            let restore_btn = button(text("Restore").size(12))
+                .padding([5, 12])
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (valid && !app.is_busy())
+                        .then(|| Message::RequestRestoreSnapshot(snap.id.clone())),
+                );
 
             let line = row![
                 column![

@@ -58,6 +58,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             app.filter == ScanFilter::Protected,
             ScanFilter::Protected,
         ),
+        button(text("Rescan").size(12.5))
+            .padding([6, 10])
+            .style(theme::secondary_button)
+            .on_press_maybe((!app.is_busy()).then_some(Message::Rescan)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -87,7 +91,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 rows_col = rows_col.push(divider());
             }
             let checked = app.selected_ids.contains(&entry.id);
-            rows_col = rows_col.push(entry_row(entry, checked));
+            rows_col = rows_col.push(entry_row(entry, checked, app.is_busy()));
         }
     }
 
@@ -120,7 +124,7 @@ fn filter_chip(label: String, active: bool, target: ScanFilter) -> Element<'stat
         .into()
 }
 
-fn entry_row(entry: &PathEntryInfo, checked: bool) -> Element<'_, Message> {
+fn entry_row(entry: &PathEntryInfo, checked: bool, busy: bool) -> Element<'_, Message> {
     let leading: Element<'_, Message> = if entry.category.is_locked() {
         container(icons::lock(14.0, theme::TEXT_DIM))
             .width(Length::Fixed(18.0))
@@ -176,7 +180,7 @@ fn entry_row(entry: &PathEntryInfo, checked: bool) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding([10, 14])
             .style(theme::row_button)
-            .on_press(Message::ToggleEntry(entry.id))
+            .on_press_maybe((!busy).then_some(Message::ToggleEntry(entry.id)))
             .into()
     }
 }
@@ -280,20 +284,21 @@ fn footer_bar(app: &App) -> Element<'_, Message> {
 
     let safe_savable = app.scan.safe_chars_savable();
 
+    let busy = app.is_busy();
     let left_controls: Element<'_, Message> = if app.show_add_chooser {
         row![
             button(text("Pick Folder").size(12.5))
                 .padding([8, 12])
                 .style(theme::primary_button)
-                .on_press(Message::PickFolder),
+                .on_press_maybe((!busy).then_some(Message::PickFolder)),
             button(text("Pick Executable").size(12.5))
                 .padding([8, 12])
                 .style(theme::secondary_button)
-                .on_press(Message::PickBinary),
+                .on_press_maybe((!busy).then_some(Message::PickBinary)),
             button(text("Cancel").size(12.5))
                 .padding([8, 10])
                 .style(theme::secondary_button)
-                .on_press(Message::ToggleAddChooser),
+                .on_press_maybe((!busy).then_some(Message::ToggleAddChooser)),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -310,7 +315,7 @@ fn footer_bar(app: &App) -> Element<'_, Message> {
             )
             .padding([8, 13])
             .style(theme::secondary_button)
-            .on_press(Message::ToggleAddChooser),
+            .on_press_maybe((!busy).then_some(Message::ToggleAddChooser)),
             button(
                 row![
                     icons::save(13.0, theme::TEXT_PATH),
@@ -321,43 +326,33 @@ fn footer_bar(app: &App) -> Element<'_, Message> {
             )
             .padding([8, 13])
             .style(theme::secondary_button)
-            .on_press(Message::BackupNow),
+            .on_press_maybe((!busy).then_some(Message::BackupNow)),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .into()
     };
 
-    let merge_selected_btn = {
-        let b = button(text(format!("Merge Selected ({selected_count})")).size(12.5))
-            .padding([8, 14])
-            .style(theme::secondary_button);
-        if selected_count > 0 {
-            b.on_press(Message::MergeSelected)
-        } else {
-            b
-        }
-    };
+    let merge_selected_btn = button(text(format!("Merge Selected ({selected_count})")).size(12.5))
+        .padding([8, 14])
+        .style(theme::secondary_button)
+        .on_press_maybe((selected_count > 0 && !busy).then_some(Message::MergeSelected));
 
     let bold_font = Font {
         weight: Weight::Medium,
         ..Font::with_name("Segoe UI")
     };
-    let merge_all_label = if safe_savable > 0 {
+    let merge_all_label = if busy {
+        "Working...".to_owned()
+    } else if safe_savable > 0 {
         format!("Merge All Safe (-{} chars)", format_num(safe_savable))
     } else {
         "Merge All Safe".to_owned()
     };
-    let merge_all_btn = {
-        let b = button(text(merge_all_label).size(12.5).font(bold_font))
-            .padding([8, 16])
-            .style(theme::primary_button);
-        if safe_savable > 0 {
-            b.on_press(Message::MergeAllSafe)
-        } else {
-            b
-        }
-    };
+    let merge_all_btn = button(text(merge_all_label).size(12.5).font(bold_font))
+        .padding([8, 16])
+        .style(theme::primary_button)
+        .on_press_maybe((safe_savable > 0 && !busy).then_some(Message::RequestMergeAllSafe));
 
     container(
         row![

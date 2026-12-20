@@ -43,23 +43,25 @@ pub fn view(app: &App) -> Element<'_, Message> {
     )
     .padding([4, 10])
     .style(theme::tray_pill_style)
-    .on_press(Message::ToggleTray);
+    .on_press_maybe((!app.is_busy()).then_some(Message::ToggleTray));
 
     let title_font = Font {
         weight: Weight::Semibold,
         ..Font::with_name("Segoe UI")
     };
 
-    let left = row![
-        icons::logo(21.0),
-        text("PathShim")
-            .size(16)
-            .font(title_font)
-            .color(theme::TEXT_PRIMARY),
-        tray_pill,
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+    let brand = mouse_area(
+        row![
+            icons::logo(21.0),
+            text("PathShim")
+                .size(16)
+                .font(title_font)
+                .color(theme::TEXT_PRIMARY),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::DragWindow);
 
     let drag_region = mouse_area(
         container(space::horizontal())
@@ -86,12 +88,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center);
 
     container(
-        row![
-            mouse_area(left).on_press(Message::DragWindow),
-            drag_region,
-            controls,
-        ]
-        .align_y(Alignment::Center),
+        row![brand, tray_pill, drag_region, controls]
+            .spacing(10)
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .height(Length::Fixed(46.0))
