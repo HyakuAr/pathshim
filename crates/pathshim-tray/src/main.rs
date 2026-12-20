@@ -1,0 +1,381 @@
+#![windows_subsystem = "windows"]
+
+use std::fs;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::thread;
+use std::time::Duration;
+
+use pathshim_core::manifest::Manifest;
+use pathshim_core::paths::{AppPaths, sibling_exe};
+use pathshim_core::registry::{TRAY_MUTEX_NAME, is_autostart_enabled, set_autostart, to_wide_null};
+use pathshim_core::shim_mgr::sync_shims;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects,
+};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WNDCLASSW,
+};
+
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
+
+const IDM_OPEN: usize = 1001;
+const IDM_SYNC: usize = 1002;
+const IDM_AUTOSTART: usize = 1003;
+const IDM_EXIT: usize = 1004;
+
+const MAX_WATCHED_DIRS: usize = 62;
+
+fn main() {
+    let Ok(paths) = AppPaths::discover() else {
+        return;
+    };
+    let _ = paths.ensure_dirs();
+
+    let mutex_name = to_wide_null(TRAY_MUTEX_NAME);
+    let mutex = unsafe { CreateMutexW(null(), 1, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(mutex);
+        }
+        return;
+    }
+
+    let _ = fs::write(&paths.tray_pid_path, std::process::id().to_string());
+
+    let stop_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    let stop_event_raw = stop_event as isize;
+
+    let watcher_paths = paths.clone();
+    let watcher_handle = thread::spawn(move || {
+        run_folder_watcher(watcher_paths, stop_event_raw);
+    });
+
+    run_tray_message_loop();
+
+    if !stop_event.is_null() {
+        unsafe {
+            SetEvent(stop_event);
+        }
+    }
+    let _ = watcher_handle.join();
+    if !stop_event.is_null() {
+        unsafe {
+            CloseHandle(stop_event);
+        }
+    }
+
+    let _ = fs::remove_file(&paths.tray_pid_path);
+    unsafe {
+        CloseHandle(mutex);
+    }
+}
+
+fn run_tray_message_loop() {
+    let class_name = to_wide_null("PathShimTrayWindowClass");
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: hinstance,
+        lpszClassName: class_name.as_ptr(),
+        ..unsafe { zeroed() }
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    let hicon = create_cube_tray_icon();
+
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = hicon;
+
+    let tip = to_wide_null("PathShim — Active");
+    let len = tip.len().min(nid.szTip.len());
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+
+    unsafe {
+        Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !hicon.is_null() {
+            DestroyIcon(hicon);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => {
+            let event = (lparam & 0xFFFF) as u32;
+            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                launch_ui();
+            } else if event == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = wparam & 0xFFFF;
+            match cmd {
+                IDM_OPEN => launch_ui(),
+                IDM_SYNC => trigger_sync(),
+                IDM_AUTOSTART => toggle_autostart(),
+                IDM_EXIT => unsafe {
+                    DestroyWindow(hwnd);
+                },
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => unsafe {
+            PostQuitMessage(0);
+            0
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn show_context_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let open_txt = to_wide_null("Open PathShim");
+        let sync_txt = to_wide_null("Sync Shims Now");
+        let auto_txt = to_wide_null("Start with Windows");
+        let exit_txt = to_wide_null("Exit");
+
+        let auto_flag = if is_autostart_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+
+        AppendMenuW(menu, MF_STRING, IDM_OPEN, open_txt.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_SYNC, sync_txt.as_ptr());
+        AppendMenuW(menu, auto_flag, IDM_AUTOSTART, auto_txt.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_txt.as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+    }
+}
+
+fn launch_ui() {
+    if let Some(ui_exe) = sibling_exe("pathshim-ui.exe") {
+        let _ = Command::new(ui_exe).spawn();
+    }
+}
+
+fn trigger_sync() {
+    if let Ok(paths) = AppPaths::discover()
+        && let Ok(mut manifest) = Manifest::load(&paths)
+    {
+        let _ = sync_shims(&paths, &mut manifest);
+    }
+}
+
+fn toggle_autostart() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let next = !is_autostart_enabled();
+    let _ = set_autostart(&exe, next);
+}
+
+/// Blocks on OS directory change notifications (zero polling, ~0% CPU at idle).
+/// Rebuilds watch handles whenever `manifest.json` changes in `data_dir`.
+fn run_folder_watcher(paths: AppPaths, stop_event_raw: isize) {
+    let stop_event = stop_event_raw as HANDLE;
+    if stop_event.is_null() {
+        return;
+    }
+
+    loop {
+        let mut watch_dirs: Vec<PathBuf> = vec![paths.data_dir.clone()];
+        if let Ok(manifest) = Manifest::load(&paths) {
+            for dir in manifest
+                .watched_folders()
+                .into_iter()
+                .take(MAX_WATCHED_DIRS)
+            {
+                watch_dirs.push(dir);
+            }
+        }
+
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(watch_dirs.len() + 1);
+        handles.push(stop_event);
+
+        for (idx, dir) in watch_dirs.iter().enumerate() {
+            let flags = if idx == 0 {
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE
+            } else {
+                FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            let wide = to_wide_null(&dir.to_string_lossy());
+            let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, flags) };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                handles.push(h);
+            }
+        }
+
+        let wait_result =
+            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+
+        let signaled_idx = wait_result.wrapping_sub(WAIT_OBJECT_0) as usize;
+
+        if signaled_idx == 0 {
+            close_watch_handles(&handles[1..]);
+            break;
+        }
+
+        if signaled_idx < handles.len() {
+            // Drain bursts (e.g., installer extracting multiple binaries) before syncing.
+            thread::sleep(Duration::from_millis(450));
+            if signaled_idx == 1 {
+                close_watch_handles(&handles[1..]);
+                continue;
+            }
+            if let Ok(mut manifest) = Manifest::load(&paths) {
+                let _ = sync_shims(&paths, &mut manifest);
+            }
+            unsafe {
+                let _ = FindNextChangeNotification(handles[signaled_idx]);
+            }
+        }
+
+        close_watch_handles(&handles[1..]);
+    }
+}
+
+fn close_watch_handles(handles: &[HANDLE]) {
+    for &h in handles {
+        unsafe {
+            FindCloseChangeNotification(h);
+        }
+    }
+}
+
+/// Builds a 16x16 isometric blue cube tray icon in memory with no external asset files.
+fn create_cube_tray_icon() -> HICON {
+    const W: usize = 16;
+    const H: usize = 16;
+    let mut bgra = [0u8; W * H * 4];
+    let mut mask = [0xFFu8; (W / 8) * H];
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            // Hexagonal silhouette of an isometric cube.
+            let in_hex = dx.abs() <= 6.2 && dy.abs() <= 6.8 && (dx.abs() * 0.58 + dy.abs()) <= 8.6;
+            if !in_hex {
+                continue;
+            }
+
+            let (r, g, b) = if dy < -0.25 * dx.abs() {
+                (96u8, 165u8, 250u8) // top face
+            } else if dx < 0.0 {
+                (59u8, 130u8, 246u8) // left face
+            } else {
+                (29u8, 78u8, 216u8) // right face
+            };
+
+            let off = (y * W + x) * 4;
+            bgra[off] = b;
+            bgra[off + 1] = g;
+            bgra[off + 2] = r;
+            bgra[off + 3] = 255;
+
+            let byte_idx = y * 2 + (x / 8);
+            let bit = 7 - (x % 8);
+            mask[byte_idx] &= !(1 << bit);
+        }
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        CreateIcon(
+            hinst,
+            W as i32,
+            H as i32,
+            1,
+            32,
+            mask.as_ptr(),
+            bgra.as_ptr(),
+        )
+    }
+}
