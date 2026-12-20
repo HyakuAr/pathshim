@@ -5,16 +5,16 @@ use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::thread;
-use std::time::Duration;
 
 use pathshim_core::manifest::Manifest;
 use pathshim_core::paths::{AppPaths, sibling_exe};
 use pathshim_core::registry::{TRAY_MUTEX_NAME, is_autostart_enabled, set_autostart, to_wide_null};
-use pathshim_core::shim_mgr::sync_shims;
+use pathshim_core::shim_mgr::sync_shims_locked;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+    LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
@@ -22,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects,
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -30,10 +30,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -45,6 +45,9 @@ const IDM_AUTOSTART: usize = 1003;
 const IDM_EXIT: usize = 1004;
 
 const MAX_WATCHED_DIRS: usize = 62;
+
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
 
 fn main() {
     let Ok(paths) = AppPaths::discover() else {
@@ -96,7 +99,11 @@ fn main() {
 
 fn run_tray_message_loop() {
     let class_name = to_wide_null("PathShimTrayWindowClass");
+    let taskbar_msg_name = to_wide_null("TaskbarCreated");
     let hinstance = unsafe { GetModuleHandleW(null()) };
+
+    let tb_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+    WM_TASKBAR_CREATED.store(tb_msg, Ordering::SeqCst);
 
     let wc = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
@@ -129,7 +136,31 @@ fn run_tray_message_loop() {
     }
 
     let hicon = create_cube_tray_icon();
+    TRAY_HICON.store(hicon as isize, Ordering::SeqCst);
 
+    add_tray_icon(hwnd, hicon);
+
+    unsafe {
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+
+        TRAY_HICON.store(0, Ordering::SeqCst);
+        if !hicon.is_null() {
+            DestroyIcon(hicon);
+        }
+    }
+}
+
+fn add_tray_icon(hwnd: HWND, hicon: HICON) {
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -144,17 +175,6 @@ fn run_tray_message_loop() {
 
     unsafe {
         Shell_NotifyIconW(NIM_ADD, &nid);
-
-        let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-        if !hicon.is_null() {
-            DestroyIcon(hicon);
-        }
     }
 }
 
@@ -164,10 +184,19 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        let hicon = TRAY_HICON.load(Ordering::Relaxed) as HICON;
+        if !hicon.is_null() {
+            add_tray_icon(hwnd, hicon);
+        }
+        return 0;
+    }
+
     match msg {
         WM_TRAY_ICON => {
             let event = (lparam & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+            if event == WM_LBUTTONUP {
                 launch_ui();
             } else if event == WM_RBUTTONUP {
                 show_context_menu(hwnd);
@@ -230,6 +259,8 @@ fn show_context_menu(hwnd: HWND) {
             hwnd,
             null(),
         );
+        // Required per KB135788 so subsequent clicks dismiss the tray menu cleanly.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 }
@@ -241,10 +272,8 @@ fn launch_ui() {
 }
 
 fn trigger_sync() {
-    if let Ok(paths) = AppPaths::discover()
-        && let Ok(mut manifest) = Manifest::load(&paths)
-    {
-        let _ = sync_shims(&paths, &mut manifest);
+    if let Ok(paths) = AppPaths::discover() {
+        let _ = sync_shims_locked(&paths);
     }
 }
 
@@ -257,14 +286,15 @@ fn toggle_autostart() {
 }
 
 /// Blocks on OS directory change notifications (zero polling, ~0% CPU at idle).
-/// Rebuilds watch handles whenever `manifest.json` changes in `data_dir`.
+/// Keeps watch handles alive across events and only rebuilds them when
+/// `manifest.json` changes in `data_dir` or an OS wait error occurs.
 fn run_folder_watcher(paths: AppPaths, stop_event_raw: isize) {
     let stop_event = stop_event_raw as HANDLE;
     if stop_event.is_null() {
         return;
     }
 
-    loop {
+    'rebuild: loop {
         let mut watch_dirs: Vec<PathBuf> = vec![paths.data_dir.clone()];
         if let Ok(manifest) = Manifest::load(&paths) {
             for dir in manifest
@@ -278,6 +308,7 @@ fn run_folder_watcher(paths: AppPaths, stop_event_raw: isize) {
 
         let mut handles: Vec<HANDLE> = Vec::with_capacity(watch_dirs.len() + 1);
         handles.push(stop_event);
+        let mut data_dir_idx: Option<usize> = None;
 
         for (idx, dir) in watch_dirs.iter().enumerate() {
             let flags = if idx == 0 {
@@ -288,37 +319,65 @@ fn run_folder_watcher(paths: AppPaths, stop_event_raw: isize) {
             let wide = to_wide_null(&dir.to_string_lossy());
             let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, flags) };
             if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                if idx == 0 {
+                    data_dir_idx = Some(handles.len());
+                }
                 handles.push(h);
             }
         }
 
-        let wait_result =
-            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+        loop {
+            let wait_result = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+            };
 
-        let signaled_idx = wait_result.wrapping_sub(WAIT_OBJECT_0) as usize;
-
-        if signaled_idx == 0 {
-            close_watch_handles(&handles[1..]);
-            break;
-        }
-
-        if signaled_idx < handles.len() {
-            // Drain bursts (e.g., installer extracting multiple binaries) before syncing.
-            thread::sleep(Duration::from_millis(450));
-            if signaled_idx == 1 {
+            if wait_result == WAIT_FAILED {
                 close_watch_handles(&handles[1..]);
-                continue;
+                if wait_stop_or_timeout(stop_event, 2_000) {
+                    return;
+                }
+                continue 'rebuild;
             }
-            if let Ok(mut manifest) = Manifest::load(&paths) {
-                let _ = sync_shims(&paths, &mut manifest);
+
+            let signaled_idx = wait_result.wrapping_sub(WAIT_OBJECT_0) as usize;
+            if signaled_idx == 0 {
+                close_watch_handles(&handles[1..]);
+                return;
             }
-            unsafe {
-                let _ = FindNextChangeNotification(handles[signaled_idx]);
+
+            if signaled_idx >= handles.len() {
+                close_watch_handles(&handles[1..]);
+                if wait_stop_or_timeout(stop_event, 1_000) {
+                    return;
+                }
+                continue 'rebuild;
+            }
+
+            // Debounce bursts while remaining immediately interruptible on shutdown.
+            if wait_stop_or_timeout(stop_event, 450) {
+                close_watch_handles(&handles[1..]);
+                return;
+            }
+
+            if Some(signaled_idx) == data_dir_idx {
+                close_watch_handles(&handles[1..]);
+                continue 'rebuild;
+            }
+
+            // Re-arm notification before syncing so changes arriving during sync are not missed.
+            let rearmed = unsafe { FindNextChangeNotification(handles[signaled_idx]) != 0 };
+            let _ = sync_shims_locked(&paths);
+
+            if !rearmed {
+                close_watch_handles(&handles[1..]);
+                continue 'rebuild;
             }
         }
-
-        close_watch_handles(&handles[1..]);
     }
+}
+
+fn wait_stop_or_timeout(stop_event: HANDLE, ms: u32) -> bool {
+    unsafe { WaitForSingleObject(stop_event, ms) == WAIT_OBJECT_0 }
 }
 
 fn close_watch_handles(handles: &[HANDLE]) {
