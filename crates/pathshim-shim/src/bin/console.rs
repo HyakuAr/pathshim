@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
-fn main() -> ExitCode {
-    pathshim_shim::run(true)
+fn main() {
+    pathshim_shim::run(true);
 }
