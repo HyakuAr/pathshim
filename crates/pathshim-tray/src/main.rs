@@ -272,9 +272,11 @@ fn launch_ui() {
 }
 
 fn trigger_sync() {
-    if let Ok(paths) = AppPaths::discover() {
-        let _ = sync_shims_locked(&paths);
-    }
+    thread::spawn(|| {
+        if let Ok(paths) = AppPaths::discover() {
+            let _ = sync_shims_locked(&paths);
+        }
+    });
 }
 
 fn toggle_autostart() {
