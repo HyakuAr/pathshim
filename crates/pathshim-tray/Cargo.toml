@@ -1,11 +1,16 @@
 [package]
 name = "pathshim-tray"
+description = "Lightweight Win32 system tray and directory watcher for PathShim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 pathshim-core.workspace = true
 windows-sys.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

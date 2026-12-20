@@ -1,10 +1,12 @@
 [package]
 name = "pathshim-shim"
+description = "Zero-dependency console and GUI shim launchers for PathShim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "pathshim-shim-console"

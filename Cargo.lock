@@ -1640,6 +1640,7 @@ version = "0.1.0"
 dependencies = [
  "pathshim-core",
  "serde_json",
+ "winresource",
 ]
 
 [[package]]
@@ -1652,6 +1653,7 @@ version = "0.1.0"
 dependencies = [
  "pathshim-core",
  "windows-sys 0.101.0",
+ "winresource",
 ]
 
 [[package]]
@@ -1661,6 +1663,7 @@ dependencies = [
  "iced",
  "pathshim-core",
  "rfd",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 
