@@ -19,6 +19,7 @@ pub enum EntryCategory {
     SharedDlls,
     SafeToMerge,
     Duplicate,
+    AlreadyManaged,
     Empty,
     Missing,
     ManagedShims,
@@ -32,7 +33,11 @@ impl EntryCategory {
     pub fn is_default_mergeable(self) -> bool {
         matches!(
             self,
-            Self::SafeToMerge | Self::Duplicate | Self::Empty | Self::Missing
+            Self::SafeToMerge
+                | Self::Duplicate
+                | Self::AlreadyManaged
+                | Self::Empty
+                | Self::Missing
         )
     }
 
@@ -44,7 +49,10 @@ impl EntryCategory {
     }
 
     pub fn is_duplicate_or_dead(self) -> bool {
-        matches!(self, Self::Duplicate | Self::Empty | Self::Missing)
+        matches!(
+            self,
+            Self::Duplicate | Self::AlreadyManaged | Self::Empty | Self::Missing
+        )
     }
 }
 
@@ -145,10 +153,32 @@ impl ScanReport {
 pub fn scan_live_path(paths: &AppPaths) -> Result<ScanReport> {
     let system_raw = read_system_path()?;
     let user_raw = read_user_path()?;
-    Ok(scan_raw_paths(&system_raw, &user_raw, &paths.shims_dir))
+    let managed_keys = crate::manifest::Manifest::load(paths)
+        .map(|m| {
+            m.watched_folders()
+                .iter()
+                .map(|p| normalize_path_key(&p.to_string_lossy()))
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    Ok(scan_raw_paths_with_managed(
+        &system_raw,
+        &user_raw,
+        &paths.shims_dir,
+        &managed_keys,
+    ))
 }
 
 pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> ScanReport {
+    scan_raw_paths_with_managed(system_raw, user_raw, shims_dir, &HashSet::new())
+}
+
+pub fn scan_raw_paths_with_managed(
+    system_raw: &str,
+    user_raw: &str,
+    shims_dir: &Path,
+    managed_folder_keys: &HashSet<String>,
+) -> ScanReport {
     let system_entries = split_path(system_raw);
     let user_entries = split_path(user_raw);
 
@@ -241,6 +271,7 @@ pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> Sca
             &key,
             &shims_key,
             &protected_roots,
+            managed_folder_keys,
             &inspection,
             has_unresolved_var,
         );
@@ -320,6 +351,7 @@ fn classify_entry(
     key: &str,
     shims_key: &str,
     protected_roots: &[String],
+    managed_folder_keys: &HashSet<String>,
     info: &DirInspection,
     has_unresolved_var: bool,
 ) -> EntryCategory {
@@ -331,6 +363,9 @@ fn classify_entry(
         .any(|p| key == p || key.starts_with(&format!("{p}\\")))
     {
         return EntryCategory::OsProtected;
+    }
+    if managed_folder_keys.contains(key) {
+        return EntryCategory::AlreadyManaged;
     }
     if !info.exists {
         // Keep unexpanded %VAR% entries locked so optional/session variables are never pruned.

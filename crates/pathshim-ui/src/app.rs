@@ -849,13 +849,14 @@ impl App {
 
 fn category_sort_rank(cat: EntryCategory) -> u8 {
     match cat {
-        EntryCategory::SafeToMerge => 0,
-        EntryCategory::Duplicate => 1,
-        EntryCategory::Empty | EntryCategory::Missing => 2,
-        EntryCategory::SharedDlls => 3,
-        EntryCategory::DllOnly => 4,
-        EntryCategory::OsProtected => 5,
-        EntryCategory::ManagedShims => 6,
+        EntryCategory::AlreadyManaged => 0,
+        EntryCategory::SafeToMerge => 1,
+        EntryCategory::Duplicate => 2,
+        EntryCategory::Empty | EntryCategory::Missing => 3,
+        EntryCategory::SharedDlls => 4,
+        EntryCategory::DllOnly => 5,
+        EntryCategory::OsProtected => 6,
+        EntryCategory::ManagedShims => 7,
     }
 }
 

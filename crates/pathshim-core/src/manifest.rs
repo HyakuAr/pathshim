@@ -15,6 +15,16 @@ use crate::scanner::TargetKind;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MANIFEST_VERSION: u32 = 1;
+pub const DEFAULT_DRIFT_CHECK_SECS: u64 = 60;
+pub const MIN_DRIFT_CHECK_SECS: u64 = 10;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_drift_check_secs() -> u64 {
+    DEFAULT_DRIFT_CHECK_SECS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -41,6 +51,13 @@ pub struct Manifest {
     pub version: u32,
     #[serde(default)]
     pub next_source_seq: u64,
+    /// When enabled, `pathshim-tray` periodically removes managed folders that
+    /// installers re-add to User PATH and notifies on System PATH drift.
+    #[serde(default = "default_true")]
+    pub auto_clean_drift: bool,
+    /// Recurrence interval in seconds for periodic PATH drift checks.
+    #[serde(default = "default_drift_check_secs")]
+    pub drift_check_secs: u64,
     pub sources: Vec<ManagedSource>,
     /// Maps lowercase command name -> preferred target binary path.
     #[serde(default)]
@@ -60,6 +77,8 @@ impl Default for Manifest {
         Self {
             version: MANIFEST_VERSION,
             next_source_seq: 0,
+            auto_clean_drift: true,
+            drift_check_secs: DEFAULT_DRIFT_CHECK_SECS,
             sources: Vec::new(),
             overrides: BTreeMap::new(),
             managed_shims: BTreeSet::new(),
@@ -158,6 +177,10 @@ impl Manifest {
             .iter()
             .position(|s| normalize_path_key(&s.path.to_string_lossy()) == key)?;
         Some(self.sources.remove(pos))
+    }
+
+    pub fn effective_drift_interval_secs(&self) -> u64 {
+        self.drift_check_secs.max(MIN_DRIFT_CHECK_SECS)
     }
 
     pub fn watched_folders(&self) -> Vec<PathBuf> {

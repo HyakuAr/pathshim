@@ -86,14 +86,16 @@ pub fn merge_selected_entries(
                     }
                 }
             }
-            EntryCategory::Empty | EntryCategory::Missing => match entry.scope {
-                PathScope::System => {
-                    remove_sys_keys.insert(entry.normalized_key.clone());
+            EntryCategory::Empty | EntryCategory::Missing | EntryCategory::AlreadyManaged => {
+                match entry.scope {
+                    PathScope::System => {
+                        remove_sys_keys.insert(entry.normalized_key.clone());
+                    }
+                    PathScope::User => {
+                        remove_usr_keys.insert(entry.normalized_key.clone());
+                    }
                 }
-                PathScope::User => {
-                    remove_usr_keys.insert(entry.normalized_key.clone());
-                }
-            },
+            }
             EntryCategory::SafeToMerge | EntryCategory::SharedDlls => {
                 // Verify directory is still accessible before removing it from PATH.
                 if !entry.expanded.is_dir() {
@@ -345,6 +347,96 @@ pub fn restore_snapshot_by_id(paths: &AppPaths, snapshot_id: &str) -> Result<Sna
     Ok(target)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DriftReport {
+    pub user_removed: Vec<String>,
+    pub system_drift: Vec<String>,
+}
+
+/// Checks User and System PATH against folders currently managed by PathShim.
+///
+/// - Any managed folder that reappeared in **User PATH** is removed
+///   automatically (after syncing shims and taking a recovery snapshot) as long
+///   as `<shims_dir>` is registered in User PATH.
+/// - Any managed folder that reappeared in **System PATH** is reported in
+///   `DriftReport::system_drift` so the tray can notify the user without
+///   triggering unsolicited UAC prompts.
+pub fn reconcile_path_drift(paths: &AppPaths) -> Result<DriftReport> {
+    let _lock = StateLock::acquire()?;
+    let mut manifest = Manifest::load(paths)?;
+    if !manifest.auto_clean_drift || manifest.sources.is_empty() {
+        return Ok(DriftReport::default());
+    }
+
+    let managed_keys: HashSet<String> = manifest
+        .watched_folders()
+        .iter()
+        .map(|p| normalize_path_key(&p.to_string_lossy()))
+        .collect();
+    if managed_keys.is_empty() {
+        return Ok(DriftReport::default());
+    }
+
+    let current_usr = read_user_path()?;
+    let current_sys = read_system_path()?;
+    let shims_key = normalize_path_key(&paths.shims_dir.to_string_lossy());
+
+    // Refuse to strip anything from PATH if PathShim's shims directory itself is not active.
+    let shims_active = split_path(&current_usr)
+        .iter()
+        .chain(split_path(&current_sys).iter())
+        .any(|e| normalize_path_key(e) == shims_key);
+    if !shims_active {
+        return Ok(DriftReport::default());
+    }
+
+    let (new_usr, user_removed) = strip_managed_duplicates(&current_usr, &managed_keys);
+    let (_, system_drift) = strip_managed_duplicates(&current_sys, &managed_keys);
+
+    if !user_removed.is_empty() && new_usr != current_usr {
+        create_snapshot(
+            paths,
+            format!(
+                "auto-clean {} drifted User PATH entries",
+                user_removed.len()
+            ),
+            current_sys,
+            current_usr,
+        )?;
+        // Refresh shims first so any newly updated executables are linked before removal.
+        sync_shims(paths, &mut manifest)?;
+        write_user_path(&new_usr)?;
+    }
+
+    Ok(DriftReport {
+        user_removed,
+        system_drift,
+    })
+}
+
+/// Toggles `manifest.auto_clean_drift` under `StateLock` and returns the new state.
+pub fn toggle_auto_clean_drift_locked(paths: &AppPaths) -> Result<bool> {
+    let _lock = StateLock::acquire()?;
+    let mut manifest = Manifest::load(paths)?;
+    manifest.auto_clean_drift = !manifest.auto_clean_drift;
+    manifest.save(paths)?;
+    Ok(manifest.auto_clean_drift)
+}
+
+fn strip_managed_duplicates(raw: &str, managed_keys: &HashSet<String>) -> (String, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for entry in split_path(raw) {
+        let key = normalize_path_key(&entry);
+        if managed_keys.contains(&key) {
+            removed.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    (join_path(&kept), removed)
+}
+
 fn ensure_shims_in_user_path(paths: &AppPaths) -> Result<()> {
     let current_usr = read_user_path()?;
     let shims_str = paths.shims_dir.to_string_lossy().to_string();
@@ -465,5 +557,15 @@ mod tests {
         remove.insert(normalize_path_key(r"C:\SharedTool"));
         let out = transform_path_entries(usr_raw, &HashSet::new(), &remove, None);
         assert_eq!(out, r"C:\UserOnly");
+    }
+
+    #[test]
+    fn strip_managed_duplicates_removes_only_managed_entries() {
+        let raw = r"C:\Shims;C:\Users\Demo\.cargo\bin;C:\KeepMe;C:\Users\Demo\.cargo\bin\";
+        let mut managed = HashSet::new();
+        managed.insert(normalize_path_key(r"C:\Users\Demo\.cargo\bin"));
+        let (cleaned, removed) = strip_managed_duplicates(raw, &managed);
+        assert_eq!(cleaned, r"C:\Shims;C:\KeepMe");
+        assert_eq!(removed.len(), 2);
     }
 }

@@ -194,6 +194,9 @@ fn format_entry_meta(entry: &PathEntryInfo) -> String {
                 format_num(entry.char_cost)
             )
         }
+        EntryCategory::AlreadyManaged => {
+            format!("in PathShim · -{} chars", format_num(entry.char_cost))
+        }
         EntryCategory::Empty => format!("empty · -{} chars", format_num(entry.char_cost)),
         EntryCategory::Missing => format!("missing · -{} chars", format_num(entry.char_cost)),
         EntryCategory::OsProtected | EntryCategory::DllOnly | EntryCategory::SharedDlls => {
@@ -246,6 +249,12 @@ fn category_badge(cat: EntryCategory) -> (&'static str, Color, Color, Color) {
             theme::BADGE_WARN_BG,
             theme::BADGE_WARN_BORDER,
             theme::BADGE_WARN_TEXT,
+        ),
+        EntryCategory::AlreadyManaged => (
+            "In PathShim",
+            theme::BADGE_BLUE_BG,
+            theme::BADGE_BLUE_BORDER,
+            theme::BADGE_BLUE_TEXT,
         ),
         EntryCategory::Empty => (
             "Empty Dir",

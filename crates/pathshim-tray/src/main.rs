@@ -8,7 +8,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 
-use pathshim_core::manifest::Manifest;
+use pathshim_core::manifest::{DEFAULT_DRIFT_CHECK_SECS, Manifest};
+use pathshim_core::ops::{reconcile_path_drift, toggle_auto_clean_drift_locked};
 use pathshim_core::paths::{AppPaths, sibling_exe};
 use pathshim_core::registry::{TRAY_MUTEX_NAME, is_autostart_enabled, set_autostart, to_wide_null};
 use pathshim_core::shim_mgr::sync_shims_locked;
@@ -25,7 +26,8 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -41,6 +43,8 @@ const TRAY_ICON_ID: u32 = 1;
 
 const IDM_OPEN: usize = 1001;
 const IDM_SYNC: usize = 1002;
+const IDM_CHECK_DRIFT: usize = 1005;
+const IDM_AUTOCLEAN: usize = 1006;
 const IDM_AUTOSTART: usize = 1003;
 const IDM_EXIT: usize = 1004;
 
@@ -48,6 +52,7 @@ const MAX_WATCHED_DIRS: usize = 62;
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn main() {
     let Ok(paths) = AppPaths::discover() else {
@@ -77,6 +82,11 @@ fn main() {
         run_folder_watcher(watcher_paths, stop_event_raw);
     });
 
+    let drift_paths = paths.clone();
+    let drift_handle = thread::spawn(move || {
+        run_drift_watcher(drift_paths, stop_event_raw);
+    });
+
     run_tray_message_loop();
 
     if !stop_event.is_null() {
@@ -85,6 +95,7 @@ fn main() {
         }
     }
     let _ = watcher_handle.join();
+    let _ = drift_handle.join();
     if !stop_event.is_null() {
         unsafe {
             CloseHandle(stop_event);
@@ -137,6 +148,7 @@ fn run_tray_message_loop() {
 
     let hicon = create_cube_tray_icon();
     TRAY_HICON.store(hicon as isize, Ordering::SeqCst);
+    TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
     add_tray_icon(hwnd, hicon);
 
@@ -153,6 +165,7 @@ fn run_tray_message_loop() {
         nid.uID = TRAY_ICON_ID;
         Shell_NotifyIconW(NIM_DELETE, &nid);
 
+        TRAY_HWND.store(0, Ordering::SeqCst);
         TRAY_HICON.store(0, Ordering::SeqCst);
         if !hicon.is_null() {
             DestroyIcon(hicon);
@@ -178,6 +191,31 @@ fn add_tray_icon(hwnd: HWND, hicon: HICON) {
     }
 }
 
+fn show_tray_balloon(title: &str, body: &str) {
+    let hwnd = TRAY_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+
+    let title_w = to_wide_null(title);
+    let tlen = title_w.len().min(nid.szInfoTitle.len());
+    nid.szInfoTitle[..tlen].copy_from_slice(&title_w[..tlen]);
+
+    let body_w = to_wide_null(body);
+    let blen = body_w.len().min(nid.szInfo.len());
+    nid.szInfo[..blen].copy_from_slice(&body_w[..blen]);
+
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -196,7 +234,7 @@ unsafe extern "system" fn window_proc(
     match msg {
         WM_TRAY_ICON => {
             let event = (lparam & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP {
+            if event == WM_LBUTTONUP || event == NIN_BALLOONUSERCLICK {
                 launch_ui();
             } else if event == WM_RBUTTONUP {
                 show_context_menu(hwnd);
@@ -208,6 +246,8 @@ unsafe extern "system" fn window_proc(
             match cmd {
                 IDM_OPEN => launch_ui(),
                 IDM_SYNC => trigger_sync(),
+                IDM_CHECK_DRIFT => trigger_drift_check(),
+                IDM_AUTOCLEAN => toggle_autoclean(),
                 IDM_AUTOSTART => toggle_autostart(),
                 IDM_EXIT => unsafe {
                     DestroyWindow(hwnd);
@@ -225,6 +265,12 @@ unsafe extern "system" fn window_proc(
 }
 
 fn show_context_menu(hwnd: HWND) {
+    let (autoclean_on, interval_secs) = AppPaths::discover()
+        .ok()
+        .and_then(|p| Manifest::load(&p).ok())
+        .map(|m| (m.auto_clean_drift, m.effective_drift_interval_secs()))
+        .unwrap_or((true, DEFAULT_DRIFT_CHECK_SECS));
+
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -232,9 +278,16 @@ fn show_context_menu(hwnd: HWND) {
         }
         let open_txt = to_wide_null("Open PathShim");
         let sync_txt = to_wide_null("Sync Shims Now");
+        let drift_txt = to_wide_null("Check PATH Drift Now");
+        let autoclean_txt = to_wide_null(&format!("Auto-clean PATH drift ({interval_secs}s)"));
         let auto_txt = to_wide_null("Start with Windows");
         let exit_txt = to_wide_null("Exit");
 
+        let autoclean_flag = if autoclean_on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
         let auto_flag = if is_autostart_enabled() {
             MF_STRING | MF_CHECKED
         } else {
@@ -243,6 +296,9 @@ fn show_context_menu(hwnd: HWND) {
 
         AppendMenuW(menu, MF_STRING, IDM_OPEN, open_txt.as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_SYNC, sync_txt.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_CHECK_DRIFT, drift_txt.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, autoclean_flag, IDM_AUTOCLEAN, autoclean_txt.as_ptr());
         AppendMenuW(menu, auto_flag, IDM_AUTOSTART, auto_txt.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_txt.as_ptr());
@@ -279,12 +335,95 @@ fn trigger_sync() {
     });
 }
 
+fn trigger_drift_check() {
+    thread::spawn(|| {
+        if let Ok(paths) = AppPaths::discover()
+            && let Ok(report) = reconcile_path_drift(&paths)
+        {
+            if !report.user_removed.is_empty() {
+                show_tray_balloon(
+                    "PathShim cleaned User PATH",
+                    &format!(
+                        "Removed {} duplicate managed folder(s) re-added to User PATH.",
+                        report.user_removed.len()
+                    ),
+                );
+            } else if !report.system_drift.is_empty() {
+                show_tray_balloon(
+                    "System PATH drift detected",
+                    &format!(
+                        "{} managed folder(s) reappeared in System PATH. Click to review and clean.",
+                        report.system_drift.len()
+                    ),
+                );
+            }
+        }
+    });
+}
+
+fn toggle_autoclean() {
+    thread::spawn(|| {
+        if let Ok(paths) = AppPaths::discover() {
+            let _ = toggle_auto_clean_drift_locked(&paths);
+        }
+    });
+}
+
 fn toggle_autostart() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let next = !is_autostart_enabled();
     let _ = set_autostart(&exe, next);
+}
+
+/// Periodically checks User and System PATH against managed folders in
+/// `manifest.json`. Removes duplicates from User PATH automatically and sends
+/// a deduplicated notification when System PATH drifts.
+fn run_drift_watcher(paths: AppPaths, stop_event_raw: isize) {
+    let stop_event = stop_event_raw as HANDLE;
+    if stop_event.is_null() {
+        return;
+    }
+
+    let mut last_notified_sys_drift: Vec<String> = Vec::new();
+
+    loop {
+        let interval_ms = Manifest::load(&paths)
+            .map(|m| m.effective_drift_interval_secs())
+            .unwrap_or(DEFAULT_DRIFT_CHECK_SECS)
+            .saturating_mul(1_000)
+            .min(u32::MAX as u64) as u32;
+
+        if wait_stop_or_timeout(stop_event, interval_ms) {
+            return;
+        }
+
+        if let Ok(report) = reconcile_path_drift(&paths) {
+            if !report.user_removed.is_empty() {
+                show_tray_balloon(
+                    "PathShim cleaned User PATH",
+                    &format!(
+                        "Automatically removed {} re-added managed folder(s) from User PATH.",
+                        report.user_removed.len()
+                    ),
+                );
+            }
+
+            if report.system_drift.is_empty() {
+                last_notified_sys_drift.clear();
+            } else if report.system_drift != last_notified_sys_drift {
+                show_tray_balloon(
+                    "System PATH drift detected",
+                    &format!(
+                        "{} managed folder(s) reappeared in System PATH. Click to open PathShim.",
+                        report.system_drift.len()
+                    ),
+                );
+                last_notified_sys_drift = report.system_drift;
+            }
+        }
+    }
 }
 
 /// Blocks on OS directory change notifications (zero polling, ~0% CPU at idle).
