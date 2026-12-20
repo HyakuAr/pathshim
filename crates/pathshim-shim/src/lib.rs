@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null;
@@ -149,7 +148,7 @@ pub fn run(is_console: bool) -> ! {
         std::process::exit(1);
     };
 
-    let cmd_key = stem.to_ascii_lowercase();
+    let cmd_key = stem.to_lowercase();
     let index_path = shims_dir.join(".index");
     let Some((kind, target)) = lookup_target(&index_path, &cmd_key) else {
         if is_console {
@@ -193,20 +192,33 @@ fn lookup_target(index_path: &Path, cmd_lower: &str) -> Option<(Kind, PathBuf)> 
     None
 }
 
-fn spawn_target(kind: Kind, target: &Path, args: &[OsString], is_console: bool) -> io::Result<i32> {
-    let mut cmd = match kind {
+fn build_command(kind: Kind, target: &Path, args: &[OsString]) -> io::Result<Command> {
+    match kind {
         Kind::Exe => {
             let mut c = Command::new(target);
             c.args(args);
-            c
+            Ok(c)
         }
         Kind::Cmd => {
-            let comspec = resolve_cmd_exe();
-            let invocation = build_cmd_invocation(target, args)?;
-            let mut c = Command::new(comspec);
-            c.arg("/d").arg("/c");
-            c.raw_arg(invocation);
-            c
+            // Delegate .cmd/.bat directly to Rust stdlib's hardened batch runner
+            // (post-CVE-2024-24576), rejecting control characters up front.
+            if target.to_string_lossy().contains(['\r', '\n', '\0']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target path contains control characters",
+                ));
+            }
+            for arg in args {
+                if arg.to_string_lossy().contains(['\r', '\n', '\0']) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "batch argument contains newline or NUL character",
+                    ));
+                }
+            }
+            let mut c = Command::new(target);
+            c.args(args);
+            Ok(c)
         }
         Kind::Ps1 => {
             let shell = resolve_powershell_exe();
@@ -214,9 +226,13 @@ fn spawn_target(kind: Kind, target: &Path, args: &[OsString], is_console: bool) 
             c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
             c.arg(target);
             c.args(args);
-            c
+            Ok(c)
         }
-    };
+    }
+}
+
+fn spawn_target(kind: Kind, target: &Path, args: &[OsString], is_console: bool) -> io::Result<i32> {
+    let mut cmd = build_command(kind, target, args)?;
 
     if is_console {
         let job = ChildJob::create();
@@ -234,84 +250,6 @@ fn spawn_target(kind: Kind, target: &Path, args: &[OsString], is_console: bool) 
         cmd.spawn()?;
         Ok(0)
     }
-}
-
-fn build_cmd_invocation(target: &Path, args: &[OsString]) -> io::Result<String> {
-    let target_str = target.to_string_lossy();
-    if target_str.contains(['\r', '\n', '\0']) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "target path contains control characters",
-        ));
-    }
-
-    let mut raw = String::new();
-    raw.push('"');
-    raw.push('"');
-    raw.push_str(&target_str);
-    raw.push('"');
-
-    for arg in args {
-        let s = arg.to_string_lossy();
-        if s.contains(['\r', '\n', '\0']) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "batch argument contains newline or NUL character",
-            ));
-        }
-        raw.push(' ');
-        append_cmd_arg(&mut raw, &s);
-    }
-
-    raw.push('"');
-    Ok(raw)
-}
-
-fn append_cmd_arg(out: &mut String, arg: &str) {
-    let needs_quotes = arg.is_empty()
-        || arg.contains([
-            ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!', ',', ';', '=',
-        ]);
-    if !needs_quotes {
-        out.push_str(arg);
-        return;
-    }
-
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => backslashes += 1,
-            '"' => {
-                for _ in 0..(backslashes * 2 + 1) {
-                    out.push('\\');
-                }
-                out.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
-                backslashes = 0;
-                out.push(ch);
-            }
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-}
-
-fn resolve_cmd_exe() -> PathBuf {
-    if let Some(comspec) = env::var_os("ComSpec") {
-        let p = PathBuf::from(comspec);
-        if p.is_absolute() && p.is_file() {
-            return p;
-        }
-    }
-    system_root().join("System32").join("cmd.exe")
 }
 
 fn resolve_powershell_exe() -> PathBuf {
@@ -348,23 +286,38 @@ fn find_on_path(exe: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn rejects_newline_injection_and_quotes_delimiters() {
-        let target = Path::new(r"C:\Tools\demo.cmd");
-        assert!(build_cmd_invocation(target, &[OsString::from("ok\ncalc.exe")]).is_err());
+    fn batch_shim_blocks_quote_breakout_and_newline_injection() {
+        let dir = env::temp_dir().join(format!("pathshim_cmd_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
-        let cmd = build_cmd_invocation(
-            target,
-            &[
-                OsString::from("--opt=val"),
-                OsString::from(r"C:\My Dir\"),
-                OsString::from("(foo)"),
-            ],
-        )
-        .unwrap();
-        assert!(cmd.contains(r#""--opt=val""#));
-        assert!(cmd.contains(r#""C:\My Dir\\""#));
-        assert!(cmd.contains(r#""(foo)""#));
+        let marker = dir.join("pwned.txt");
+        let noop_script = dir.join("noop.cmd");
+        let echo_script = dir.join("echo_arg.cmd");
+        fs::write(&noop_script, "@echo off\r\nexit /b 0\r\n").unwrap();
+        fs::write(&echo_script, "@echo off\r\necho ARG1=%~1\r\nexit /b 0\r\n").unwrap();
+
+        // Newline injection must be rejected before spawning.
+        assert!(build_command(Kind::Cmd, &noop_script, &[OsString::from("ok\necho hi")]).is_err());
+
+        // Classic BatBadBut quote-breakout payload must NOT execute on the cmd.exe
+        // command line (stderr/exit may reject or pass safely, never create marker).
+        let payload = format!(r#"foo" & echo pwn > "{}" & ""#, marker.display());
+        let _ = build_command(Kind::Cmd, &noop_script, &[OsString::from(&payload)])
+            .and_then(|mut c| c.output());
+        assert!(!marker.exists(), "command injection marker was created");
+
+        // Benign `--flag=value` must stay intact as a single argument.
+        let out2 = build_command(Kind::Cmd, &echo_script, &[OsString::from("--flag=value")])
+            .unwrap()
+            .output()
+            .unwrap();
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(stdout2.contains("ARG1=--flag=value"), "got: {stdout2}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
