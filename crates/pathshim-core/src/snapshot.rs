@@ -101,6 +101,11 @@ pub fn list_snapshots(paths: &AppPaths) -> Result<Vec<Snapshot>> {
 }
 
 pub fn load_snapshot(paths: &AppPaths, id: &str) -> Result<Snapshot> {
+    if !is_valid_snapshot_id(id) {
+        return Err(Error::InvalidOperation(format!(
+            "invalid snapshot id `{id}`"
+        )));
+    }
     let p = snapshot_file(paths, id);
     let raw = fs::read_to_string(&p).map_err(|e| Error::io_path(&p, e))?;
     let snap: Snapshot = serde_json::from_str(&raw)?;
@@ -110,28 +115,44 @@ pub fn load_snapshot(paths: &AppPaths, id: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
+fn is_valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn snapshot_file(paths: &AppPaths, id: &str) -> PathBuf {
     paths.snapshots_dir.join(format!("{id}.json"))
 }
 
 fn write_emergency_restore_script(paths: &AppPaths, snap: &Snapshot) -> Result<()> {
-    let sys_escaped = ps_single_quote(&snap.system_path);
-    let usr_escaped = ps_single_quote(&snap.user_path);
+    let usr_b64 = base64_encode(snap.user_path.as_bytes());
+    let sys_b64 = base64_encode(snap.system_path.as_bytes());
+    let safe_reason: String = snap
+        .reason
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' | '\0' => ' ',
+            other => other,
+        })
+        .collect();
 
     let script = format!(
         r#"#Requires -Version 5.1
 # PathShim Emergency PATH Recovery Script
 # Snapshot ID : {id}
 # Created UTC : {ts}
-# Reason      : {reason}
+# Reason      : {safe_reason}
 #
 # Uses .NET Registry APIs directly (ExpandString) instead of setx so long PATH
 # values (>1024 / >2047 characters) are restored without truncation.
 
 $ErrorActionPreference = 'Stop'
 
-$UserPath   = '{usr_escaped}'
-$SystemPath = '{sys_escaped}'
+$UserPath   = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{usr_b64}'))
+$SystemPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{sys_b64}'))
 
 function Broadcast-EnvironmentChange {{
     Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
@@ -172,14 +193,42 @@ Write-Host 'Done. Open a new terminal to verify PATH.' -ForegroundColor Cyan
 "#,
         id = snap.id,
         ts = snap.created_at.to_rfc3339(),
-        reason = snap.reason.replace('\n', " "),
     );
 
-    write_atomic(&paths.restore_script_path, script.as_bytes(), false)
+    // Prepend UTF-8 BOM so Windows PowerShell 5.1 parses the script as UTF-8.
+    let mut with_bom = Vec::with_capacity(3 + script.len());
+    with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    with_bom.extend_from_slice(script.as_bytes());
+    write_atomic(&paths.restore_script_path, &with_bom, false)
 }
 
-fn ps_single_quote(s: &str) -> String {
-    s.replace('\'', "''")
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -187,16 +236,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_verifies_and_generates_restore_script() {
+    fn snapshot_verifies_and_generates_bom_base64_restore_script() {
         let base = std::env::temp_dir().join(format!("pathshim_snap_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let paths = AppPaths::from_roots(base.join("data"), base.join("recovery"));
 
         let snap = create_snapshot(
             &paths,
-            "unit test",
+            "unit test\r\ninjection",
             r"C:\Windows\System32;C:\Tools".to_owned(),
-            r"C:\Users\Demo\.cargo\bin".to_owned(),
+            r"C:\Users\José\O’Connor\.cargo\bin".to_owned(),
         )
         .unwrap();
 
@@ -205,9 +254,14 @@ mod tests {
         assert_eq!(loaded.system_path, snap.system_path);
         assert!(paths.restore_script_path.is_file());
 
-        let script = fs::read_to_string(&paths.restore_script_path).unwrap();
+        let raw_bytes = fs::read(&paths.restore_script_path).unwrap();
+        assert_eq!(&raw_bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        let script = std::str::from_utf8(&raw_bytes[3..]).unwrap();
         assert!(script.contains("RegistryValueKind]::ExpandString"));
-        assert!(script.contains(r"C:\Windows\System32;C:\Tools"));
+        assert!(script.contains("FromBase64String"));
+        assert!(!script.contains("O’Connor"));
+
+        assert!(load_snapshot(&paths, r"..\evil").is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

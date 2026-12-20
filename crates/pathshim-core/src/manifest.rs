@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ use crate::error::{Error, Result};
 use crate::paths::AppPaths;
 use crate::registry::{PathScope, atomic_replace, normalize_path_key};
 use crate::scanner::TargetKind;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -25,6 +28,9 @@ pub struct ManagedSource {
     pub path: PathBuf,
     pub kind: SourceKind,
     pub original_scope: Option<PathScope>,
+    /// Preserves unexpanded/raw PATH text (e.g. `%JAVA_HOME%\bin`) for lossless unmerge.
+    #[serde(default)]
+    pub original_raw: Option<String>,
     pub priority: u32,
     pub enabled: bool,
     pub added_at: DateTime<Utc>,
@@ -33,6 +39,8 @@ pub struct ManagedSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
+    #[serde(default)]
+    pub next_source_seq: u64,
     pub sources: Vec<ManagedSource>,
     /// Maps lowercase command name -> preferred target binary path.
     #[serde(default)]
@@ -41,15 +49,21 @@ pub struct Manifest {
     /// unrelated files placed in the shims directory.
     #[serde(default)]
     pub managed_shims: BTreeSet<String>,
+    /// Tracks whether each managed shim filename is linked to the GUI runtime
+    /// so unchanged shims are not deleted and re-linked while running.
+    #[serde(default)]
+    pub shim_is_gui: BTreeMap<String, bool>,
 }
 
 impl Default for Manifest {
     fn default() -> Self {
         Self {
             version: MANIFEST_VERSION,
+            next_source_seq: 0,
             sources: Vec::new(),
             overrides: BTreeMap::new(),
             managed_shims: BTreeSet::new(),
+            shim_is_gui: BTreeMap::new(),
         }
     }
 }
@@ -96,6 +110,16 @@ impl Manifest {
         kind: SourceKind,
         original_scope: Option<PathScope>,
     ) -> bool {
+        self.add_source_with_raw(path, kind, original_scope, None)
+    }
+
+    pub fn add_source_with_raw(
+        &mut self,
+        path: PathBuf,
+        kind: SourceKind,
+        original_scope: Option<PathScope>,
+        original_raw: Option<String>,
+    ) -> bool {
         let key = normalize_path_key(&path.to_string_lossy());
         if self
             .sources
@@ -111,12 +135,15 @@ impl Manifest {
             .max()
             .map(|p| p + 1)
             .unwrap_or(0);
-        let id = format!("src-{:04}", self.sources.len() + 1);
+        let floor = self.sources.len() as u64;
+        self.next_source_seq = self.next_source_seq.max(floor) + 1;
+        let id = format!("src-{:04}", self.next_source_seq);
         self.sources.push(ManagedSource {
             id,
             path,
             kind,
             original_scope,
+            original_raw,
             priority: next_priority,
             enabled: true,
             added_at: Utc::now(),
@@ -168,7 +195,12 @@ pub fn write_atomic(dest: &Path, bytes: &[u8], keep_backup: bool) -> Result<()> 
         let _ = fs::copy(dest, &backup);
     }
 
-    let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}.{seq}",
+        dest.display(),
+        std::process::id()
+    ));
     {
         let mut file = File::create(&tmp).map_err(|e| Error::io_path(&tmp, e))?;
         file.write_all(bytes).map_err(|e| Error::io_path(&tmp, e))?;
@@ -205,6 +237,25 @@ mod tests {
         let loaded = Manifest::load(&paths).unwrap();
         assert_eq!(loaded.sources.len(), 1);
         assert_eq!(loaded.sources[0].path, PathBuf::from(r"C:\Tools\bin"));
+
+        let mut m2 = loaded;
+        assert!(m2.add_source(
+            PathBuf::from(r"C:\Tools\other"),
+            SourceKind::Folder,
+            Some(PathScope::User)
+        ));
+        let first_id = m2.sources[0].id.clone();
+        let second_id = m2.sources[1].id.clone();
+        assert_ne!(first_id, second_id);
+        m2.remove_source_by_path(Path::new(r"C:\Tools\bin"));
+        assert!(m2.add_source(
+            PathBuf::from(r"C:\Tools\third"),
+            SourceKind::Folder,
+            Some(PathScope::User)
+        ));
+        let third_id = m2.sources[1].id.clone();
+        assert_ne!(third_id, first_id);
+        assert_ne!(third_id, second_id);
 
         let _ = fs::remove_dir_all(&base);
     }

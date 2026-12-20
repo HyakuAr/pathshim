@@ -94,6 +94,7 @@ pub struct PathEntryInfo {
     pub ps1_count: usize,
     pub dll_count: usize,
     pub duplicate_count: usize,
+    pub is_cross_scope_duplicate: bool,
     pub category: EntryCategory,
 }
 
@@ -190,8 +191,29 @@ pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> Sca
         let duplicated_from_system = scope == PathScope::User && cross_scope_seen.contains(&key);
 
         let expanded_str = expand_env_vars(raw);
+        let has_unresolved_var = has_unexpanded_env_var(&expanded_str);
         let expanded = PathBuf::from(&expanded_str);
         let inspection = inspect_directory(&expanded);
+
+        if duplicated_from_system {
+            entries.push(PathEntryInfo {
+                id: next_id,
+                raw: raw.to_owned(),
+                expanded,
+                normalized_key: key,
+                scope,
+                char_cost: count_in_scope * (raw.len() + 1),
+                exe_count: inspection.exe_count,
+                script_count: inspection.script_count,
+                ps1_count: inspection.ps1_count,
+                dll_count: inspection.dll_count,
+                duplicate_count: count_in_scope + 1,
+                is_cross_scope_duplicate: true,
+                category: EntryCategory::Duplicate,
+            });
+            next_id += 1;
+            continue;
+        }
 
         // Emit a dedicated cleanup row for redundant duplicates when an entry
         // appears multiple times in the same scope.
@@ -209,31 +231,19 @@ pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> Sca
                 ps1_count: inspection.ps1_count,
                 dll_count: inspection.dll_count,
                 duplicate_count: count_in_scope,
+                is_cross_scope_duplicate: false,
                 category: EntryCategory::Duplicate,
             });
             next_id += 1;
         }
 
-        if duplicated_from_system {
-            entries.push(PathEntryInfo {
-                id: next_id,
-                raw: raw.to_owned(),
-                expanded,
-                normalized_key: key,
-                scope,
-                char_cost: raw.len() + 1,
-                exe_count: inspection.exe_count,
-                script_count: inspection.script_count,
-                ps1_count: inspection.ps1_count,
-                dll_count: inspection.dll_count,
-                duplicate_count: 2,
-                category: EntryCategory::Duplicate,
-            });
-            next_id += 1;
-            continue;
-        }
-
-        let category = classify_entry(&key, &shims_key, &protected_roots, &inspection);
+        let category = classify_entry(
+            &key,
+            &shims_key,
+            &protected_roots,
+            &inspection,
+            has_unresolved_var,
+        );
         entries.push(PathEntryInfo {
             id: next_id,
             raw: raw.to_owned(),
@@ -246,6 +256,7 @@ pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> Sca
             ps1_count: inspection.ps1_count,
             dll_count: inspection.dll_count,
             duplicate_count: 1,
+            is_cross_scope_duplicate: false,
             category,
         });
         next_id += 1;
@@ -263,6 +274,7 @@ pub fn scan_raw_paths(system_raw: &str, user_raw: &str, shims_dir: &Path) -> Sca
 #[derive(Debug, Default)]
 struct DirInspection {
     exists: bool,
+    readable: bool,
     exe_count: usize,
     script_count: usize,
     ps1_count: usize,
@@ -275,12 +287,14 @@ fn inspect_directory(dir: &Path) -> DirInspection {
     }
     let mut info = DirInspection {
         exists: true,
+        readable: false,
         ..Default::default()
     };
 
     let Ok(read_dir) = fs::read_dir(dir) else {
         return info;
     };
+    info.readable = true;
 
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -307,6 +321,7 @@ fn classify_entry(
     shims_key: &str,
     protected_roots: &[String],
     info: &DirInspection,
+    has_unresolved_var: bool,
 ) -> EntryCategory {
     if key == shims_key {
         return EntryCategory::ManagedShims;
@@ -318,7 +333,15 @@ fn classify_entry(
         return EntryCategory::OsProtected;
     }
     if !info.exists {
-        return EntryCategory::Missing;
+        // Keep unexpanded %VAR% entries locked so optional/session variables are never pruned.
+        return if has_unresolved_var {
+            EntryCategory::OsProtected
+        } else {
+            EntryCategory::Missing
+        };
+    }
+    if !info.readable {
+        return EntryCategory::OsProtected;
     }
 
     let runnable = info.exe_count + info.script_count + info.ps1_count;
@@ -430,6 +453,25 @@ pub fn discover_targets_in_dir(dir: &Path) -> Vec<DiscoveredTarget> {
     let mut targets: Vec<_> = best_by_name.into_values().collect();
     targets.sort_by_key(|a| a.name.to_ascii_lowercase());
     targets
+}
+
+fn has_unexpanded_env_var(expanded: &str) -> bool {
+    let bytes = expanded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'%') {
+                if rel_end > 0 {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn kind_rank(kind: TargetKind) -> u8 {

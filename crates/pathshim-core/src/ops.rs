@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,8 +8,8 @@ use crate::error::{Error, Result};
 use crate::manifest::{Manifest, SourceKind};
 use crate::paths::{AppPaths, sibling_exe};
 use crate::registry::{
-    PathScope, contains_system32, fnv1a_hex, join_path, normalize_path_key, read_system_path,
-    read_user_path, run_elevated_helper, split_path, write_user_path,
+    PathScope, StateLock, contains_system32, fnv1a_hex, join_path, normalize_path_key,
+    read_system_path, read_user_path, run_elevated_helper, sha256_hex, split_path, write_user_path,
 };
 use crate::scanner::{EntryCategory, PathEntryInfo};
 use crate::shim_mgr::{SyncReport, sync_shims};
@@ -37,9 +36,9 @@ pub struct MergeOutcome {
 /// Order of operations guarantees zero downtime and safe rollback:
 /// 1. Snapshot current System and User PATH + write `EMERGENCY_RESTORE.ps1`.
 /// 2. Add non-duplicate folders to `manifest.json` and sync shims on disk.
-/// 3. Update User PATH (non-admin) with `<shims_dir>` prepended.
-/// 4. If System PATH changed, invoke `pathshim-elevate.exe` via UAC.
-///    If the user cancels UAC, rollback manifest and User PATH changes cleanly.
+/// 3. If System PATH changed, invoke `pathshim-elevate.exe` via UAC first;
+///    if cancelled, roll back manifest and shims cleanly before touching User PATH.
+/// 4. Re-read User PATH and apply User PATH updates with `<shims_dir>` prepended.
 pub fn merge_selected_entries(
     paths: &AppPaths,
     selected: &[PathEntryInfo],
@@ -48,6 +47,7 @@ pub fn merge_selected_entries(
         return Err(Error::InvalidOperation("no entries selected".into()));
     }
 
+    let _lock = StateLock::acquire()?;
     let current_sys = read_system_path()?;
     let current_usr = read_user_path()?;
 
@@ -72,14 +72,20 @@ pub fn merge_selected_entries(
             continue;
         }
         match entry.category {
-            EntryCategory::Duplicate => match entry.scope {
-                PathScope::System => {
-                    dedup_sys_keys.insert(entry.normalized_key.clone());
+            EntryCategory::Duplicate => {
+                if entry.is_cross_scope_duplicate {
+                    remove_usr_keys.insert(entry.normalized_key.clone());
+                } else {
+                    match entry.scope {
+                        PathScope::System => {
+                            dedup_sys_keys.insert(entry.normalized_key.clone());
+                        }
+                        PathScope::User => {
+                            dedup_usr_keys.insert(entry.normalized_key.clone());
+                        }
+                    }
                 }
-                PathScope::User => {
-                    dedup_usr_keys.insert(entry.normalized_key.clone());
-                }
-            },
+            }
             EntryCategory::Empty | EntryCategory::Missing => match entry.scope {
                 PathScope::System => {
                     remove_sys_keys.insert(entry.normalized_key.clone());
@@ -89,14 +95,17 @@ pub fn merge_selected_entries(
                 }
             },
             EntryCategory::SafeToMerge | EntryCategory::SharedDlls => {
-                if entry.expanded.is_dir() {
-                    manifest.add_source(
-                        entry.expanded.clone(),
-                        SourceKind::Folder,
-                        Some(entry.scope),
-                    );
-                    added_any_shims = true;
+                // Verify directory is still accessible before removing it from PATH.
+                if !entry.expanded.is_dir() {
+                    continue;
                 }
+                manifest.add_source_with_raw(
+                    entry.expanded.clone(),
+                    SourceKind::Folder,
+                    Some(entry.scope),
+                    Some(entry.raw.clone()),
+                );
+                added_any_shims = true;
                 match entry.scope {
                     PathScope::System => {
                         remove_sys_keys.insert(entry.normalized_key.clone());
@@ -111,14 +120,6 @@ pub fn merge_selected_entries(
     }
 
     let new_sys = transform_path_entries(&current_sys, &dedup_sys_keys, &remove_sys_keys, None);
-    let shims_to_ensure = added_any_shims.then_some(paths.shims_dir.as_path());
-    let new_usr = transform_path_entries(
-        &current_usr,
-        &dedup_usr_keys,
-        &remove_usr_keys,
-        shims_to_ensure,
-    );
-
     if new_sys != current_sys && !contains_system32(&new_sys) {
         return Err(Error::InvalidOperation(
             "refusing to write System PATH without System32".into(),
@@ -130,23 +131,44 @@ pub fn merge_selected_entries(
 
     // Apply elevated System PATH update first so if the user cancels UAC we
     // haven't modified User PATH yet and can roll back manifest cleanly.
-    if new_sys != current_sys
-        && let Err(err) = apply_system_path_elevated(&current_sys, &new_sys, &snapshot.id)
-    {
-        let mut rollback = previous_manifest;
-        let _ = sync_shims(paths, &mut rollback);
-        return Err(err);
+    let mut system_changed = false;
+    if new_sys != current_sys {
+        if let Err(err) = apply_system_path_elevated(paths, &current_sys, &new_sys, &snapshot.id) {
+            let mut rollback = previous_manifest;
+            let _ = sync_shims(paths, &mut rollback);
+            return Err(err);
+        }
+        system_changed = true;
     }
 
-    if new_usr != current_usr {
-        write_user_path(&new_usr)?;
+    // Re-read User PATH after the potentially long UAC prompt to avoid clobbering
+    // concurrent edits from other processes.
+    let latest_usr = read_user_path()?;
+    let shims_to_ensure = added_any_shims.then_some(paths.shims_dir.as_path());
+    let new_usr = transform_path_entries(
+        &latest_usr,
+        &dedup_usr_keys,
+        &remove_usr_keys,
+        shims_to_ensure,
+    );
+
+    if new_usr != latest_usr
+        && let Err(err) = write_user_path(&new_usr)
+    {
+        if system_changed {
+            return Err(Error::InvalidOperation(format!(
+                "System PATH updated, but User PATH write failed ({err}). Restore snapshot {} or run EMERGENCY_RESTORE.ps1.",
+                snapshot.id
+            )));
+        }
+        return Err(err);
     }
 
     Ok(MergeOutcome {
         snapshot,
         sync,
         system_chars_saved: current_sys.len().saturating_sub(new_sys.len()),
-        user_chars_saved: current_usr.len().saturating_sub(new_usr.len()),
+        user_chars_saved: latest_usr.len().saturating_sub(new_usr.len()),
         merged_count: selected.len(),
     })
 }
@@ -165,12 +187,25 @@ pub fn add_manual_source(paths: &AppPaths, target: PathBuf) -> Result<SyncReport
         )));
     };
 
+    let _lock = StateLock::acquire()?;
     let mut manifest = Manifest::load(paths)?;
     manifest.add_source(target, kind, None);
     let sync = sync_shims(paths, &mut manifest)?;
 
     ensure_shims_in_user_path(paths)?;
     Ok(sync)
+}
+
+/// Sets a command target override under the cross-process state lock and syncs shims.
+pub fn set_shim_override_locked(
+    paths: &AppPaths,
+    cmd_lower: String,
+    target: PathBuf,
+) -> Result<SyncReport> {
+    let _lock = StateLock::acquire()?;
+    let mut manifest = Manifest::load(paths)?;
+    manifest.overrides.insert(cmd_lower, target);
+    sync_shims(paths, &mut manifest)
 }
 
 /// Removes a managed source from PathShim. When `restore_to_path` is true and
@@ -180,6 +215,7 @@ pub fn remove_managed_source(
     source_path: &Path,
     restore_to_path: bool,
 ) -> Result<SyncReport> {
+    let _lock = StateLock::acquire()?;
     let mut manifest = Manifest::load(paths)?;
     let removed = manifest
         .remove_source_by_path(source_path)
@@ -195,18 +231,21 @@ pub fn remove_managed_source(
             current_usr.clone(),
         )?;
 
-        let path_str = removed.path.to_string_lossy().to_string();
+        let restore_entry = removed
+            .original_raw
+            .clone()
+            .unwrap_or_else(|| removed.path.to_string_lossy().to_string());
         match scope {
             PathScope::User => {
-                let updated = append_entry_if_missing(&current_usr, &path_str);
+                let updated = append_entry_if_missing(&current_usr, &restore_entry);
                 if updated != current_usr {
                     write_user_path(&updated)?;
                 }
             }
             PathScope::System => {
-                let updated = append_entry_if_missing(&current_sys, &path_str);
+                let updated = append_entry_if_missing(&current_sys, &restore_entry);
                 if updated != current_sys {
-                    apply_system_path_elevated(&current_sys, &updated, &snapshot.id)?;
+                    apply_system_path_elevated(paths, &current_sys, &updated, &snapshot.id)?;
                 }
             }
         }
@@ -215,9 +254,67 @@ pub fn remove_managed_source(
     sync_shims(paths, &mut manifest)
 }
 
+/// Restores all sources that originated from System or User PATH back to their
+/// original scope and clears all managed sources and shims.
+pub fn unmerge_all_sources(paths: &AppPaths) -> Result<SyncReport> {
+    let _lock = StateLock::acquire()?;
+    let mut manifest = Manifest::load(paths)?;
+    if manifest.sources.is_empty() {
+        return sync_shims(paths, &mut manifest);
+    }
+
+    let current_sys = read_system_path()?;
+    let current_usr = read_user_path()?;
+
+    let mut new_sys = current_sys.clone();
+    let mut user_restores = Vec::new();
+
+    for src in &manifest.sources {
+        if let Some(scope) = src.original_scope {
+            let entry = src
+                .original_raw
+                .clone()
+                .unwrap_or_else(|| src.path.to_string_lossy().to_string());
+            match scope {
+                PathScope::System => new_sys = append_entry_if_missing(&new_sys, &entry),
+                PathScope::User => user_restores.push(entry),
+            }
+        }
+    }
+
+    let snapshot = create_snapshot(
+        paths,
+        format!("unmerge all ({} sources)", manifest.sources.len()),
+        current_sys.clone(),
+        current_usr,
+    )?;
+
+    if new_sys != current_sys {
+        apply_system_path_elevated(paths, &current_sys, &new_sys, &snapshot.id)?;
+    }
+
+    let latest_usr = read_user_path()?;
+    let mut new_usr = latest_usr.clone();
+    for entry in &user_restores {
+        new_usr = append_entry_if_missing(&new_usr, entry);
+    }
+    let mut remove_shims = HashSet::new();
+    remove_shims.insert(normalize_path_key(&paths.shims_dir.to_string_lossy()));
+    new_usr = transform_path_entries(&new_usr, &HashSet::new(), &remove_shims, None);
+
+    if new_usr != latest_usr {
+        write_user_path(&new_usr)?;
+    }
+
+    manifest.sources.clear();
+    manifest.overrides.clear();
+    sync_shims(paths, &mut manifest)
+}
+
 /// Restores both System and User PATH from a verified snapshot. Prompts UAC
 /// only when System PATH differs from the snapshot.
 pub fn restore_snapshot_by_id(paths: &AppPaths, snapshot_id: &str) -> Result<Snapshot> {
+    let _lock = StateLock::acquire()?;
     let target = load_snapshot(paths, snapshot_id)?;
     let current_sys = read_system_path()?;
     let current_usr = read_user_path()?;
@@ -236,7 +333,7 @@ pub fn restore_snapshot_by_id(paths: &AppPaths, snapshot_id: &str) -> Result<Sna
                 "snapshot System PATH does not contain System32".into(),
             ));
         }
-        apply_system_path_elevated(&current_sys, &target.system_path, &pre.id)?;
+        apply_system_path_elevated(paths, &current_sys, &target.system_path, &pre.id)?;
     }
 
     if target.user_path != current_usr {
@@ -251,37 +348,45 @@ fn ensure_shims_in_user_path(paths: &AppPaths) -> Result<()> {
     let shims_str = paths.shims_dir.to_string_lossy().to_string();
     let updated = prepend_entry_if_missing(&current_usr, &shims_str);
     if updated != current_usr {
-        let current_sys = read_system_path().unwrap_or_default();
-        let _ = create_snapshot(
+        let current_sys = read_system_path()?;
+        create_snapshot(
             paths,
             "register PathShim shims directory in User PATH",
             current_sys,
             current_usr,
-        );
+        )?;
         write_user_path(&updated)?;
     }
     Ok(())
 }
 
-fn apply_system_path_elevated(current_sys: &str, new_sys: &str, snapshot_id: &str) -> Result<()> {
+fn apply_system_path_elevated(
+    paths: &AppPaths,
+    current_sys: &str,
+    new_sys: &str,
+    snapshot_id: &str,
+) -> Result<()> {
     let helper = sibling_exe("pathshim-elevate.exe").ok_or_else(|| {
         Error::InvalidOperation("pathshim-elevate.exe not found next to application".into())
     })?;
 
+    paths.ensure_dirs()?;
     let req = ElevationRequest {
         expected_system_hash: fnv1a_hex(current_sys.as_bytes()),
         new_system_path: new_sys.to_owned(),
         snapshot_id: snapshot_id.to_owned(),
     };
-    let op_file = env::temp_dir().join(format!(
-        "pathshim-elevate-{}-{}.json",
-        std::process::id(),
-        fnv1a_hex(new_sys.as_bytes())
-    ));
     let payload = serde_json::to_vec(&req)?;
-    fs::write(&op_file, payload).map_err(|e| Error::io_path(&op_file, e))?;
+    let digest = sha256_hex(&payload);
 
-    let res = run_elevated_helper(&helper, &op_file);
+    let op_file = paths.data_dir.join(format!(
+        "elevate-{}-{}.json",
+        std::process::id(),
+        &digest[..16]
+    ));
+    fs::write(&op_file, &payload).map_err(|e| Error::io_path(&op_file, e))?;
+
+    let res = run_elevated_helper(&helper, &op_file, &digest);
     let _ = fs::remove_file(&op_file);
     res
 }
@@ -349,5 +454,14 @@ mod tests {
 
         let out = transform_path_entries(raw, &dedup, &remove, Some(Path::new(r"C:\Shims")));
         assert_eq!(out, r"C:\Shims;C:\Windows\System32;C:\App");
+    }
+
+    #[test]
+    fn cross_scope_duplicate_is_removed_from_user_path() {
+        let usr_raw = r"C:\SharedTool;C:\UserOnly";
+        let mut remove = HashSet::new();
+        remove.insert(normalize_path_key(r"C:\SharedTool"));
+        let out = transform_path_entries(usr_raw, &HashSet::new(), &remove, None);
+        assert_eq!(out, r"C:\UserOnly");
     }
 }
