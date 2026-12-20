@@ -1,0 +1,211 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::paths::AppPaths;
+use crate::registry::{PathScope, atomic_replace, normalize_path_key};
+use crate::scanner::TargetKind;
+
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceKind {
+    Folder,
+    Binary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedSource {
+    pub id: String,
+    pub path: PathBuf,
+    pub kind: SourceKind,
+    pub original_scope: Option<PathScope>,
+    pub priority: u32,
+    pub enabled: bool,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub sources: Vec<ManagedSource>,
+    /// Maps lowercase command name -> preferred target binary path.
+    #[serde(default)]
+    pub overrides: BTreeMap<String, PathBuf>,
+    /// Tracks shim filenames created by PathShim so sync never deletes
+    /// unrelated files placed in the shims directory.
+    #[serde(default)]
+    pub managed_shims: BTreeSet<String>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            version: MANIFEST_VERSION,
+            sources: Vec::new(),
+            overrides: BTreeMap::new(),
+            managed_shims: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub command_lower: String,
+    pub kind: TargetKind,
+    pub target: PathBuf,
+}
+
+impl Manifest {
+    pub fn load(paths: &AppPaths) -> Result<Self> {
+        if !paths.manifest_path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&paths.manifest_path)
+            .map_err(|e| Error::io_path(&paths.manifest_path, e))?;
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(m) => Ok(m),
+            Err(primary_err) => {
+                let backup = paths.manifest_path.with_extension("json.bak");
+                if backup.exists() {
+                    let bak_raw =
+                        fs::read_to_string(&backup).map_err(|e| Error::io_path(&backup, e))?;
+                    if let Ok(recovered) = serde_json::from_str::<Self>(&bak_raw) {
+                        return Ok(recovered);
+                    }
+                }
+                Err(Error::Json(primary_err))
+            }
+        }
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<()> {
+        paths.ensure_dirs()?;
+        let data = serde_json::to_vec_pretty(self)?;
+        write_atomic(&paths.manifest_path, &data, true)
+    }
+
+    pub fn add_source(
+        &mut self,
+        path: PathBuf,
+        kind: SourceKind,
+        original_scope: Option<PathScope>,
+    ) -> bool {
+        let key = normalize_path_key(&path.to_string_lossy());
+        if self
+            .sources
+            .iter()
+            .any(|s| normalize_path_key(&s.path.to_string_lossy()) == key)
+        {
+            return false;
+        }
+        let next_priority = self
+            .sources
+            .iter()
+            .map(|s| s.priority)
+            .max()
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let id = format!("src-{:04}", self.sources.len() + 1);
+        self.sources.push(ManagedSource {
+            id,
+            path,
+            kind,
+            original_scope,
+            priority: next_priority,
+            enabled: true,
+            added_at: Utc::now(),
+        });
+        true
+    }
+
+    pub fn remove_source_by_path(&mut self, path: &Path) -> Option<ManagedSource> {
+        let key = normalize_path_key(&path.to_string_lossy());
+        let pos = self
+            .sources
+            .iter()
+            .position(|s| normalize_path_key(&s.path.to_string_lossy()) == key)?;
+        Some(self.sources.remove(pos))
+    }
+
+    pub fn watched_folders(&self) -> Vec<PathBuf> {
+        self.sources
+            .iter()
+            .filter(|s| s.enabled && s.kind == SourceKind::Folder && s.path.is_dir())
+            .map(|s| s.path.clone())
+            .collect()
+    }
+}
+
+/// Writes the flat tab-separated shim index read by `pathshim-shim`.
+///
+/// Format per line: `<lowercase_command>\t<exe|cmd|ps1>\t<absolute_target_path>`
+pub fn write_shim_index(index_path: &Path, entries: &[IndexEntry]) -> Result<()> {
+    let mut out = String::with_capacity(entries.len() * 64);
+    for entry in entries {
+        out.push_str(&entry.command_lower);
+        out.push('\t');
+        out.push_str(entry.kind.as_index_tag());
+        out.push('\t');
+        out.push_str(&entry.target.to_string_lossy());
+        out.push('\n');
+    }
+    write_atomic(index_path, out.as_bytes(), false)
+}
+
+pub fn write_atomic(dest: &Path, bytes: &[u8], keep_backup: bool) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
+    }
+
+    if keep_backup && dest.exists() {
+        let backup = PathBuf::from(format!("{}.bak", dest.display()));
+        let _ = fs::copy(dest, &backup);
+    }
+
+    let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), std::process::id()));
+    {
+        let mut file = File::create(&tmp).map_err(|e| Error::io_path(&tmp, e))?;
+        file.write_all(bytes).map_err(|e| Error::io_path(&tmp, e))?;
+        file.sync_all().map_err(|e| Error::io_path(&tmp, e))?;
+    }
+
+    atomic_replace(&tmp, dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_roundtrip_and_dedup_sources() {
+        let base =
+            std::env::temp_dir().join(format!("pathshim_manifest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let paths = AppPaths::from_roots(base.join("data"), base.join("recovery"));
+
+        let mut m = Manifest::default();
+        assert!(m.add_source(
+            PathBuf::from(r"C:\Tools\bin"),
+            SourceKind::Folder,
+            Some(PathScope::User)
+        ));
+        assert!(!m.add_source(
+            PathBuf::from(r"c:\tools\bin\"),
+            SourceKind::Folder,
+            Some(PathScope::User)
+        ));
+        m.save(&paths).unwrap();
+
+        let loaded = Manifest::load(&paths).unwrap();
+        assert_eq!(loaded.sources.len(), 1);
+        assert_eq!(loaded.sources[0].path, PathBuf::from(r"C:\Tools\bin"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

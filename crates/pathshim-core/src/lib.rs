@@ -1,0 +1,9 @@
+pub mod error;
+pub mod manifest;
+pub mod ops;
+pub mod paths;
+pub mod pe;
+pub mod registry;
+pub mod scanner;
+pub mod shim_mgr;
+pub mod snapshot;
