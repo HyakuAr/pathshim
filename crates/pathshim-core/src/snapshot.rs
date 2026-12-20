@@ -167,8 +167,8 @@ function Broadcast-EnvironmentChange {{
     )
 }}
 
-$userKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-if ($null -eq $userKey) {{ throw 'Failed to open HKCU\Environment' }}
+$userKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($null -eq $userKey) {{ throw 'Failed to open or create HKCU\Environment' }}
 $userKey.SetValue('Path', $UserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
 $userKey.Close()
 Write-Host "Restored User PATH ($($UserPath.Length) chars)." -ForegroundColor Green

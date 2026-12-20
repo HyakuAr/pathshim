@@ -161,6 +161,8 @@ pub fn merge_selected_entries(
                 snapshot.id
             )));
         }
+        let mut rollback = previous_manifest;
+        let _ = sync_shims(paths, &mut rollback);
         return Err(err);
     }
 

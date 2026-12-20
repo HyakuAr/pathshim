@@ -47,7 +47,7 @@ pub enum PathScope {
 pub struct TrayStatus {
     pub active: bool,
     pub pid: Option<u32>,
-    pub working_set_bytes: Option<u64>,
+    pub private_bytes: Option<u64>,
 }
 
 /// Cross-process named mutex guard synchronizing reads/writes of `manifest.json`,
@@ -109,8 +109,8 @@ pub fn read_user_path() -> Result<String> {
 
 pub fn write_user_path(new_path: &str) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu
-        .open_subkey_with_flags(USER_ENV_SUBKEY, KEY_WRITE)
+    let (key, _) = hkcu
+        .create_subkey_with_flags(USER_ENV_SUBKEY, KEY_WRITE)
         .map_err(|e| Error::Registry(format!("open HKCU environment for write: {e}")))?;
     write_expand_sz(&key, "Path", new_path)?;
     broadcast_environment_change();
@@ -264,7 +264,7 @@ pub fn normalize_path_key(raw: &str) -> String {
     } else {
         collapsed.as_str()
     };
-    trimmed.to_ascii_lowercase()
+    trimmed.to_lowercase()
 }
 
 /// Computes a deterministic 64-bit FNV-1a hex digest.
@@ -461,7 +461,7 @@ pub fn query_tray_status(pid_file: &Path) -> TrayStatus {
         return TrayStatus {
             active: false,
             pid: None,
-            working_set_bytes: None,
+            private_bytes: None,
         };
     }
     unsafe {
@@ -471,16 +471,16 @@ pub fn query_tray_status(pid_file: &Path) -> TrayStatus {
     let pid = fs::read_to_string(pid_file)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
-    let working_set_bytes = pid.and_then(query_process_working_set);
+    let private_bytes = pid.and_then(query_process_private_bytes);
 
     TrayStatus {
         active: true,
         pid,
-        working_set_bytes,
+        private_bytes,
     }
 }
 
-fn query_process_working_set(pid: u32) -> Option<u64> {
+fn query_process_private_bytes(pid: u32) -> Option<u64> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -512,8 +512,8 @@ pub fn is_autostart_enabled() -> bool {
 
 pub fn set_autostart(tray_exe: &Path, enabled: bool) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu
-        .open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)
+    let (key, _) = hkcu
+        .create_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)
         .map_err(|e| Error::Registry(format!("open HKCU Run key: {e}")))?;
     if enabled {
         let cmd = format!("\"{}\"", tray_exe.to_string_lossy());

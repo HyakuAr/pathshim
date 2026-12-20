@@ -100,7 +100,7 @@ pub fn resolve_shims(manifest: &Manifest) -> Vec<ResolvedShim> {
         match source.kind {
             SourceKind::Folder => {
                 for target in discover_targets_in_dir(&source.path) {
-                    let key = target.name.to_ascii_lowercase();
+                    let key = target.name.to_lowercase();
                     candidates.entry(key).or_default().push(target);
                 }
             }
@@ -117,7 +117,7 @@ pub fn resolve_shims(manifest: &Manifest) -> Vec<ResolvedShim> {
                 let Some(stem) = source.path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let key = stem.to_ascii_lowercase();
+                let key = stem.to_lowercase();
                 if key.is_empty() {
                     continue;
                 }

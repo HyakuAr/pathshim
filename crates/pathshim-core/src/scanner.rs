@@ -429,7 +429,7 @@ pub fn discover_targets_in_dir(dir: &Path) -> Vec<DiscoveredTarget> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let key = stem.to_ascii_lowercase();
+        let key = stem.to_lowercase();
         if key.is_empty() || key.starts_with('.') {
             continue;
         }

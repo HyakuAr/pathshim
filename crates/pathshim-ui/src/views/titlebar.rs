@@ -14,7 +14,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
 
     let tray_label = if app.tray_status.active {
-        if let Some(bytes) = app.tray_status.working_set_bytes {
+        if let Some(bytes) = app.tray_status.private_bytes {
             let mb = bytes as f64 / (1024.0 * 1024.0);
             format!("Tray Active · {mb:.1} MB")
         } else {
