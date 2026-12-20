@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create as a draft release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version tag '$env:RELEASE_TAG'. Expected format like v0.1.0"
+          }
+          if (git rev-parse -q --verify "refs/tags/$env:RELEASE_TAG" 2>$null) {
+            throw "Tag '$env:RELEASE_TAG' already exists."
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package release archive and checksums
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "PathShim-$env:RELEASE_TAG-windows-x86_64"
+          $stage = Join-Path "dist" $name
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          $bins = @(
+            'pathshim-ui.exe',
+            'pathshim-tray.exe',
+            'pathshim-elevate.exe',
+            'pathshim-shim-console.exe',
+            'pathshim-shim-gui.exe'
+          )
+          foreach ($bin in $bins) {
+            Copy-Item (Join-Path 'target\release' $bin) $stage
+          }
+          Copy-Item 'README.md' $stage
+          Copy-Item 'LICENSE' $stage
+
+          $zipPath = Join-Path 'dist' "$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Path (Join-Path 'dist' 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "PathShim-$env:RELEASE_TAG-windows-x86_64"
+          $args = @(
+            'release', 'create', $env:RELEASE_TAG,
+            "dist/$name.zip",
+            'dist/SHA256SUMS.txt',
+            '--target', $env:TARGET_SHA,
+            '--title', "PathShim $env:RELEASE_TAG",
+            '--generate-notes'
+          )
+          if ($env:IS_DRAFT -eq 'true') { $args += '--draft' }
+          if ($env:IS_PRERELEASE -eq 'true') { $args += '--prerelease' }
+          & gh @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
